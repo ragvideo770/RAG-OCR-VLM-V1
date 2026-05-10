@@ -1,0 +1,35 @@
+# Core ML
+torch
+torchaudio
+
+# Ollama
+ollama
+
+# Vector DB
+qdrant-client
+
+
+# Video/Audio
+moviepy
+ffmpeg-python
+
+# API
+fastapi
+uvicorn
+python-multipart
+
+# Utils
+numpy
+tqdm
+pydantic
+python-dotenv
+whisperx
+pyannote.audio
+
+# GraphRAG core (obligatoire)
+networkx>=3.2
+rapidfuzz>=3.5
+
+# GraphRAG community detection (recommandé — sans : fallback greedy modularity)
+python-igraph>=0.11
+leidenalg>=0.10
