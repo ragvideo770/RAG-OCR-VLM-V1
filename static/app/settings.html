@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Settings — askVGIA</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com"/>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+  <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css"/>
+  <link rel="stylesheet" href="/app-assets/css/style.css?v=3"/>
+  <link rel="stylesheet" href="/app-assets/css/pages.css?v=3"/>
+</head>
+<body>
+  <div class="app">
+
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <a href="/" class="logo">
+          <svg width="26" height="26" viewBox="0 0 32 32" fill="none"><rect x="2" y="2" width="28" height="28" rx="8" fill="url(#sbLogoGrad)"/><path d="M11 12L16 22L21 12" stroke="white" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><defs><linearGradient id="sbLogoGrad" x1="0" y1="0" x2="32" y2="32"><stop offset="0%" stop-color="#8b85ff"/><stop offset="100%" stop-color="#6C5CE7"/></linearGradient></defs></svg>
+          <span class="logo-text">ask<span class="lt-accent">VGIA</span></span>
+        </a>
+        <div class="sidebar-section-label">Workspace</div>
+        <nav class="sidebar-menu">
+          <a href="/app/index.html" class="menu-item"><i class="fa-solid fa-comments"></i><span class="menu-label">Ask</span></a>
+          <a href="/app/my-videos.html" class="menu-item"><i class="fa-solid fa-film"></i><span class="menu-label">My Videos</span></a>
+          <a href="/app/upload.html" class="menu-item"><i class="fa-solid fa-cloud-arrow-up"></i><span class="menu-label">Upload</span></a>
+          <a href="/app/history.html" class="menu-item"><i class="fa-solid fa-clock-rotate-left"></i><span class="menu-label">History</span></a>
+        </nav>
+        <div class="sidebar-section-label">Account</div>
+        <nav class="sidebar-menu">
+          <a href="/app/pricing.html" class="menu-item"><i class="fa-solid fa-gem"></i><span class="menu-label">Pricing</span></a>
+          <a href="/app/settings.html" class="menu-item active"><i class="fa-solid fa-gear"></i><span class="menu-label">Settings</span></a>
+        </nav>
+      </div>
+      <div class="sidebar-bottom">
+        <a href="/" class="menu-item logout"><i class="fa-solid fa-arrow-right-from-bracket"></i><span class="menu-label">Sign out</span></a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-title">
+          <span class="crumb">Account</span><span class="crumb-sep">/</span><h1>Settings</h1>
+        </div>
+        <div class="top-actions">
+          <button class="icon-btn" id="theme-toggle"><i class="fa-regular fa-moon"></i></button>
+          <button class="icon-btn" id="notif-btn"><i class="fa-regular fa-bell"></i><span class="notif-dot"></span></button>
+          <div class="user-menu" id="user-menu">
+            <div class="user-avatar">A</div>
+            <span class="user-name">Aman</span>
+            <i class="fa-solid fa-chevron-down"></i>
+            <div class="dropdown-menu" id="user-dropdown">
+              <a href="/app/settings.html"><i class="fa-solid fa-user"></i> Profile</a>
+              <a href="/app/settings.html"><i class="fa-solid fa-gear"></i> Settings</a>
+              <a href="/app/pricing.html"><i class="fa-solid fa-gem"></i> Upgrade</a>
+              <div class="dropdown-divider"></div>
+              <a href="/" class="danger"><i class="fa-solid fa-arrow-right-from-bracket"></i> Sign out</a>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div class="content-wrapper single-column">
+        <div class="page-header">
+          <h1>Settings</h1>
+          <p>Manage your profile, security, notifications and billing.</p>
+        </div>
+
+        <div class="settings-grid">
+          <div class="settings-nav">
+            <a href="#profile" class="settings-nav-item active" data-section="profile"><i class="fa-solid fa-user"></i> Profile</a>
+            <a href="#account" class="settings-nav-item" data-section="account"><i class="fa-solid fa-shield-halved"></i> Security</a>
+            <a href="#notifications" class="settings-nav-item" data-section="notifications"><i class="fa-solid fa-bell"></i> Notifications</a>
+            <a href="#appearance" class="settings-nav-item" data-section="appearance"><i class="fa-solid fa-palette"></i> Appearance</a>
+            <a href="#billing" class="settings-nav-item" data-section="billing"><i class="fa-solid fa-credit-card"></i> Billing</a>
+          </div>
+
+          <div class="settings-content">
+            <!-- PROFILE -->
+            <div class="settings-section active" id="profile">
+              <h2>Profile</h2>
+              <div class="settings-card">
+                <div class="avatar-upload">
+                  <div class="user-avatar-lg">A</div>
+                  <div>
+                    <h4 style="font-size:14px;font-weight:600;margin-bottom:4px;">Profile photo</h4>
+                    <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px;">PNG or JPG, max 2 MB.</p>
+                    <div class="avatar-actions">
+                      <button class="btn-primary"><i class="fa-solid fa-camera"></i> Change</button>
+                      <button class="btn-filter"><i class="fa-solid fa-trash"></i> Remove</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="form-group">
+                  <label>Full name</label>
+                  <input type="text" value="Aman Sharma" class="form-input"/>
+                </div>
+                <div class="form-row">
+                  <div class="form-group">
+                    <label>Email</label>
+                    <input type="email" value="aman@example.com" class="form-input"/>
+                  </div>
+                  <div class="form-group">
+                    <label>Username</label>
+                    <input type="text" value="aman_dev" class="form-input"/>
+                  </div>
+                </div>
+                <div class="form-group">
+                  <label>Bio</label>
+                  <textarea class="form-input" rows="3">AI enthusiast and full-stack developer.</textarea>
+                </div>
+                <div class="form-actions">
+                  <button class="btn-primary">Save changes</button>
+                  <button class="btn-filter">Cancel</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- SECURITY -->
+            <div class="settings-section" id="account">
+              <h2>Security</h2>
+              <div class="settings-card">
+                <div class="form-group">
+                  <label>Current password</label>
+                  <input type="password" placeholder="Enter current password" class="form-input"/>
+                </div>
+                <div class="form-row">
+                  <div class="form-group">
+                    <label>New password</label>
+                    <input type="password" placeholder="At least 12 characters" class="form-input"/>
+                  </div>
+                  <div class="form-group">
+                    <label>Confirm</label>
+                    <input type="password" placeholder="Re-type new password" class="form-input"/>
+                  </div>
+                </div>
+                <div class="form-actions">
+                  <button class="btn-primary">Update password</button>
+                </div>
+              </div>
+
+              <div class="settings-card">
+                <div class="toggle-row">
+                  <div class="toggle-info">
+                    <h4>Two-factor authentication</h4>
+                    <p>Require a one-time code when signing in from a new device.</p>
+                  </div>
+                  <div class="toggle-switch" id="toggle-2fa"></div>
+                </div>
+                <div class="toggle-row">
+                  <div class="toggle-info">
+                    <h4>API access</h4>
+                    <p>Allow programmatic access to your library via personal tokens.</p>
+                  </div>
+                  <div class="toggle-switch active" id="toggle-api"></div>
+                </div>
+              </div>
+
+              <div class="settings-card danger-zone">
+                <h3><i class="fa-solid fa-triangle-exclamation"></i> Danger zone</h3>
+                <p>Permanently delete your account and all indexed videos. This cannot be undone.</p>
+                <button class="btn-danger"><i class="fa-solid fa-trash"></i> Delete account</button>
+              </div>
+            </div>
+
+            <!-- NOTIFICATIONS -->
+            <div class="settings-section" id="notifications">
+              <h2>Notifications</h2>
+              <div class="settings-card">
+                <div class="toggle-row">
+                  <div class="toggle-info">
+                    <h4>Indexing complete</h4>
+                    <p>Email me when a video finishes processing.</p>
+                  </div>
+                  <div class="toggle-switch active" id="notif-email"></div>
+                </div>
+                <div class="toggle-row">
+                  <div class="toggle-info">
+                    <h4>Browser push</h4>
+                    <p>Show a desktop notification for important events.</p>
+                  </div>
+                  <div class="toggle-switch active" id="notif-push"></div>
+                </div>
+                <div class="toggle-row">
+                  <div class="toggle-info">
+                    <h4>Product updates</h4>
+                    <p>Occasional emails about new features and improvements.</p>
+                  </div>
+                  <div class="toggle-switch" id="notif-marketing"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- APPEARANCE -->
+            <div class="settings-section" id="appearance">
+              <h2>Appearance</h2>
+              <div class="settings-card">
+                <div class="toggle-row">
+                  <div class="toggle-info">
+                    <h4>Dark mode</h4>
+                    <p>Switch between light and dark themes.</p>
+                  </div>
+                  <div class="toggle-switch active" id="toggle-dark"></div>
+                </div>
+                <div class="toggle-row">
+                  <div class="toggle-info">
+                    <h4>Compact sidebar</h4>
+                    <p>Show only icons in the sidebar.</p>
+                  </div>
+                  <div class="toggle-switch" id="toggle-compact"></div>
+                </div>
+                <div class="toggle-row">
+                  <div class="toggle-info">
+                    <h4>Reduced motion</h4>
+                    <p>Minimize animations and transitions.</p>
+                  </div>
+                  <div class="toggle-switch" id="toggle-motion"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- BILLING -->
+            <div class="settings-section" id="billing">
+              <h2>Billing</h2>
+              <div class="settings-card">
+                <div class="plan-badge">Pro plan · Active</div>
+                <p class="plan-renew">Your plan renews on <strong>June 15, 2026</strong>. You'll be charged <strong>$19.00</strong>.</p>
+                <div class="form-actions">
+                  <a href="/app/pricing.html" class="btn-primary">Change plan</a>
+                  <button class="btn-filter">Cancel subscription</button>
+                </div>
+              </div>
+
+              <h3 style="margin-top:20px; font-size:14px; margin-bottom:12px; font-weight:600; letter-spacing:0.04em; color:var(--text-muted); text-transform:uppercase;">Payment history</h3>
+              <div class="settings-card">
+                <div class="billing-row">
+                  <div>
+                    <h4>Pro plan — Monthly</h4>
+                    <p>May 15, 2026 · Visa ···· 4242</p>
+                  </div>
+                  <span class="billing-amount">$19.00</span>
+                </div>
+                <div class="billing-row">
+                  <div>
+                    <h4>Pro plan — Monthly</h4>
+                    <p>April 15, 2026 · Visa ···· 4242</p>
+                  </div>
+                  <span class="billing-amount">$19.00</span>
+                </div>
+                <div class="billing-row">
+                  <div>
+                    <h4>Pro plan — Monthly</h4>
+                    <p>March 15, 2026 · Visa ···· 4242</p>
+                  </div>
+                  <span class="billing-amount">$19.00</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script src="/app-assets/js/main.js?v=3"></script>
+</body>
+</html>

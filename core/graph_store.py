@@ -302,6 +302,9 @@ class GraphStore:
 
         Returns dict with counts: {"speakers": N, "scenes": N, "new_nodes": N}
         """
+        # FIX-1: normalise video_id — strip whitespace that can arrive from
+        # URL-encoded paths (e.g. %20 prefix) or caller mistakes.
+        video_id = (video_id or "").strip()
         chunk_ids = getattr(video_store, "_video_chunks", {}).get(video_id, set())
         meta_store = getattr(video_store, "_meta", {})
 
@@ -314,7 +317,7 @@ class GraphStore:
             chunk_type = m.get("chunk_type", "speech")
 
             if chunk_type == "speech" and spk and spk.lower() not in (
-                "unknown", "speaker_00", "", "none"
+                "", "none", "unknown",
             ):
                 speaker_chunks.setdefault(spk, []).append(m)
 
@@ -372,8 +375,9 @@ class GraphStore:
             if key not in self.graph:
                 # Try to infer a human-readable name from the label
                 display_name = spk_label
-                if re.match(r"^speaker_\d+$", spk_label, re.IGNORECASE):
-                    display_name = f"Speaker {spk_label.split('_')[-1]}"
+                if re.match(r"^speaker_(\d+)$", spk_label, re.IGNORECASE):
+                    num = int(re.match(r"^speaker_(\d+)$", spk_label, re.IGNORECASE).group(1))
+                    display_name = f"Speaker {num + 1}"  # 0-indexed → 1-indexed
 
                 self.graph.add_node(
                     key,

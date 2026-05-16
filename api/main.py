@@ -1,38 +1,3 @@
-"""
-api/main.py — Video Intelligence API v6.2 (BUG-7 + BUG-4: Metadata Registry)
-==================================================================================
-BUG-7 FIX:
-  - Added confirmed: bool = False to AskRequest
-  - Added reformulated_question: Optional[str] = None to AskRequest
-  - Added ClarificationResponse pydantic model
-  - When confirmed=False: runs a 150-token JSON-mode clarification call
-    and returns ClarificationResponse WITHOUT doing any search.
-  - When confirmed=True: uses reformulated_question (or original) for the
-    full search+generation pipeline.
-
-BUG-4 FIX:
-  - Created core/metadata.py with VideoMetadata dataclass + VideoMetadataRegistry.
-  - Registry is loaded at startup and persisted to data/faiss_store/video_metadata.json.
-  - generate_and_register() called at END of _run_ingest_sync() — one LLM call.
-  - /videos endpoint now returns title, summary, keywords, topics per video.
-  - New /videos/search?q=... endpoint for discovery queries.
-  - New /video/{id}/metadata GET + PATCH endpoints.
-
-Previous versions:
-  v5.1 + VLM patch:
-    NEW-1 : VLM/CLIP support for visual understanding
-    NEW-2 : /vision/* endpoints
-    NEW-3 : Hook into ingestion pipeline for frame indexing
-  v5.0 → v5.1 fixes:
-    FIX-1  asyncio / run_in_executor
-    FIX-2  Correct method names
-    FIX-3  DotDict for AgenticSearch compatibility
-    FIX-4  Two separate ThreadPoolExecutors
-    FIX-5  Idempotence for upload/ingest
-    DOC7-FIX-1  add_done_callback instead of future.result()
-    DOC7-FIX-2  /download-yt endpoint
-"""
-
 from __future__ import annotations
 
 
@@ -42,6 +7,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import shutil
 import time
 import sys
@@ -56,6 +22,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Request,
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
@@ -154,8 +121,32 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# ── No-cache middleware for JS/CSS/HTML assets ───────────────────────
+# Prevents browsers from serving stale JS after server-side updates.
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request as StarletteRequest
+from starlette.responses import Response as StarletteResponse
+
+class NoCacheAssetsMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: StarletteRequest, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path.endswith((".js", ".css", ".html")):
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        return response
+
+app.add_middleware(NoCacheAssetsMiddleware)
+
+APP_DIR = STATIC_DIR / "app"
+
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+# Serve entire app subfolder as /app-assets so HTML pages can reference css/js
+if APP_DIR.exists():
+    app.mount("/app-assets", StaticFiles(directory=str(APP_DIR)), name="app_assets")
 
 # ── singletons ───────────────────────────────────────────────────────
 transcriber: Optional[Any] = None
@@ -341,7 +332,19 @@ def _init_components() -> None:
 
     if graph_extractor is None and GraphExtractor is not None:
         try:
-            graph_extractor = GraphExtractor(llm_client=llm_client)
+            from core.graph_extractor import ExtractorConfig as _EC
+            _ecfg = _EC(
+                max_workers=getattr(settings, "graph_extractor_max_workers", 1),
+                entity_timeout_s=getattr(settings, "graph_extract_timeout_s", 45),
+                relation_timeout_s=getattr(settings, "graph_extract_relation_timeout_s", 60),
+                max_text_chars=getattr(settings, "graph_extract_max_text_chars", 900),
+                entity_num_predict=getattr(settings, "graph_extract_num_predict", 300),
+                relation_num_predict=getattr(settings, "graph_extract_num_predict", 300),
+                max_entities_per_chunk=getattr(settings, "graph_max_entities_per_chunk", 10),
+                max_relations_per_chunk=getattr(settings, "graph_max_relations_per_chunk", 8),
+                use_heuristic_fallback=getattr(settings, "graph_extract_use_heuristic_fallback", True),
+            )
+            graph_extractor = GraphExtractor(llm_client=llm_client, config=_ecfg)
             logger.info("✅ GraphExtractor ready")
         except Exception as e:
             logger.warning("GraphExtractor init failed: %s", e)
@@ -443,6 +446,26 @@ def _cfg(name: str, default: Any = None) -> Any:
     return getattr(settings, name, default)
 
 
+_YES_NO_START_RE = re.compile(r"^(did|does|do|is|are|was|were|can|could|will|has|have)\b", re.IGNORECASE)
+
+def _is_stale_cache_answer(question: str, cached: dict) -> bool:
+    """
+    Return True if a cached answer looks like a stale bad answer that should
+    be regenerated instead of served:
+      - Answer starts with 'YES' but the question is not a yes/no question
+        (catches the old YES-bleed bug).
+    """
+    answer: str = (
+        cached.get("answer")
+        or (cached.get("llm") or {}).get("answer")
+        or ""
+    )
+    if answer.startswith("YES") and not _YES_NO_START_RE.match(question.strip()):
+        logger.info("Cache stale (YES-bleed): skipping cached answer for %r", question[:60])
+        return True
+    return False
+
+
 def _generate_video_id(filename: str) -> str:
     h = hashlib.md5(filename.encode("utf-8")).hexdigest()[:8]
     safe = "".join(c if c.isalnum() else "_" for c in Path(filename).stem)[:40]
@@ -476,17 +499,22 @@ def _format_ts(seconds: Any) -> str:
 
 
 def _resolve_search_top_k(requested_top_k: Optional[int], *, with_vision: bool = False) -> int:
-    """Broader candidate pool for reranking + adaptive LLM evidence selection."""
+    """Candidate pool for reranking. Keep small — reranker is CPU-bound and slow.
+    Vector search already ranked well; reranker just needs the top candidates."""
     if requested_top_k is not None:
         return max(1, min(int(requested_top_k), 50))
-    return 24 if with_vision else 20
+    # 6 candidates: reranking 6 chunks ≈ 8-10s vs 10 chunks ≈ 18s vs 12 chunks ≈ 22s.
+    # Vector search pre-filters well; top-6 is sufficient for most queries.
+    return 8 if with_vision else 6
 
 
 def _resolve_rerank_top_k(requested_top_k: Optional[int], candidate_count: int) -> int:
     if candidate_count <= 0:
         return 0
     if requested_top_k is None:
-        return candidate_count
+        # Hard cap at 6: reranker is CPU-bound (~3s/chunk on CPU).
+        # Reranking 6 chunks ≈ 8-10s. Quality is fine — vector search pre-ranks well.
+        return min(6, candidate_count)
     return max(1, min(int(requested_top_k), candidate_count))
 
 
@@ -496,6 +524,8 @@ def _normalize_result(r: Any) -> DotDict:
         "score", "rerank_score", "dense_score", "sparse_score",
         "start_time", "end_time", "language", "speaker",
         "chunk_type", "key_points", "metadata", "strategy",
+        # visual-specific fields that may be top-level
+        "caption", "short_caption", "ocr_text", "description", "label",
     )
     d = DotDict()
     if isinstance(r, dict):
@@ -512,6 +542,26 @@ def _normalize_result(r: Any) -> DotDict:
                 d[k] = val
     if not d.get("text"):
         d["text"] = d.get("original_text") or d.get("search_text") or ""
+    # FIX: For visual chunks, build a display_text from all possible caption
+    # sources so the frontend always has human-readable text to show.
+    # Priority: short_caption → caption → ocr_text → description → text
+    if (d.get("chunk_type") or "speech") == "visual":
+        meta = d.get("metadata") or {}
+        if isinstance(meta, str):
+            try:
+                import json as _json
+                meta = _json.loads(meta)
+            except Exception:
+                meta = {}
+        candidates = [
+            d.get("short_caption") or meta.get("short_caption"),
+            d.get("caption")       or meta.get("caption"),
+            d.get("ocr_text")      or meta.get("ocr_text"),
+            d.get("description")   or meta.get("description"),
+            d.get("label")         or meta.get("label"),
+            d.get("text"),
+        ]
+        d["display_text"] = next((c for c in candidates if c and str(c).strip()), "")
     d["start_fmt"] = _format_ts(d.get("start_time"))
     d["end_fmt"]   = _format_ts(d.get("end_time"))
     return d
@@ -867,10 +917,10 @@ def _run_ingest_sync(
             )
             # ── SPEAKER ENRICHMENT: inject speaker/scene nodes from metadata ──
             # This runs WITHOUT Ollama — pure metadata scan, always succeeds.
-            if graph_store is not None and video_store is not None:
+            if graph_store is not None and store is not None:
                 try:
                     enrich_stats = graph_store.enrich_from_video_store(
-                        video_store=video_store, video_id=video_id,
+                        video_store=store, video_id=video_id,
                     )
                     graph_store.save()
                     logger.info(
@@ -891,10 +941,10 @@ def _run_ingest_sync(
     else:
         result["steps"].append("graph: SKIPPED")
         # Even without full graph building, enrich speaker nodes from metadata
-        if graph_store is not None and video_store is not None:
+        if graph_store is not None and store is not None:
             try:
                 enrich_stats = graph_store.enrich_from_video_store(
-                    video_store=video_store, video_id=video_id,
+                    video_store=store, video_id=video_id,
                 )
                 graph_store.save()
                 logger.info(
@@ -988,6 +1038,42 @@ def _strip_translate_prefix(query: str) -> str:
     return stripped if len(stripped) >= 3 else query
 
 
+# ── FIX: STT/name aliases — keep multiple surface forms together so both
+# retrieval and final answering understand common transcription variants.
+_STT_NAME_EQUIVALENTS: List[List[str]] = [
+    ["Yoshua Bengio", "Joshua Bengio", "Yoshua Benjio", "Joshua Benjio"],
+    # "Jeffington" is a known STT corruption of "Geoffrey Hinton" / "Jeff Hinton"
+    ["Geoffrey Hinton", "Jeffrey Hinton", "Jeffington", "Jeff Hinton",
+     "Geoffry Hinton", "Geoffry", "Geoff Hinton"],
+    ["Yann LeCun", "Yan LeCun", "Yann Le Cun", "Yan Le Cun"],
+]
+
+def _expand_query_aliases(query: str) -> str:
+    """Append equivalent name spellings when one variant is present.
+
+    Example:
+        'did they mention Geoffrey Hinton' ->
+        'did they mention Geoffrey Hinton Jeffrey Hinton'
+    """
+    base = (query or "").strip()
+    if not base:
+        return query
+
+    extras: List[str] = []
+    lowered = base.lower()
+    for variants in _STT_NAME_EQUIVALENTS:
+        matched = any(v.lower() in lowered for v in variants)
+        if not matched:
+            continue
+        for variant in variants:
+            if variant.lower() not in lowered and variant not in extras:
+                extras.append(variant)
+
+    if not extras:
+        return query
+    return f"{base} {' '.join(extras)}"
+
+
 def _do_search_sync(
     query: str,
     video_id: Optional[str] = None,
@@ -996,29 +1082,218 @@ def _do_search_sync(
 ) -> List[DotDict]:
     if store is None or embedder is None:
         return []
-    # For translation queries, search on the actual topic, not the meta-directive
+
     search_query = _strip_translate_prefix(query)
+    if not search_query or not search_query.strip():
+        logger.warning("_do_search_sync: empty query after stripping, skipping search.")
+        return []
+
+    search_query = _expand_query_aliases(search_query)
+
+    from core.llm_client import (
+        _detect_intent as _detect_query_intent,
+        _extract_all_timestamps as _extract_all_ts,
+        _filter_results_by_timestamp as _filter_by_ts,
+    )
+    import re as _re
+
+    query_intent = _detect_query_intent(query or search_query)
+    q_text = (query or search_query or "").lower()
+    target_timestamps = _extract_all_ts(query or search_query)
+
+    speech_timestamp_query = (
+        query_intent == "timestamp_lookup"
+        and bool(_re.search(
+            r"(say|said|says|talk|talked|talks|talking|mention|mentioned|speak|spoke|words?|quote|discuss|discussed|about)",
+            q_text,
+        ))
+    )
+    visual_query = (
+        query_intent == "visual"
+        or bool(_re.search(
+            r"(image|visual|frame|screen|slide|board|diagram|photo|show|look|wear|wearing|wore|outfit|dress|dressed|clothes|clothing|shirt|jacket|suit|uniform|costume|color|colour|red|blue|green|black|white|pink|hair|glasses|beard)",
+            q_text,
+        ))
+    )
+    semantic_with_vision = bool(with_vision or visual_query or (query_intent == "timestamp_lookup" and not speech_timestamp_query))
+
+    def _chunk_type_of(item: Any) -> str:
+        return str(getattr(item, "chunk_type", None) or (item.get("chunk_type") if isinstance(item, dict) else None) or "speech")
+
+    def _result_id(item: Any) -> str:
+        return str(getattr(item, "chunk_id", None) or (item.get("chunk_id") if isinstance(item, dict) else None) or "")
+
+    def _result_start(item: Any) -> float:
+        try:
+            return float(getattr(item, "start_time", None) or (item.get("start_time") if isinstance(item, dict) else None) or getattr(item, "start", None) or (item.get("start") if isinstance(item, dict) else None) or 0.0)
+        except Exception:
+            return 0.0
+
+    def _result_end(item: Any) -> float:
+        try:
+            end = float(getattr(item, "end_time", None) or (item.get("end_time") if isinstance(item, dict) else None) or getattr(item, "end", None) or (item.get("end") if isinstance(item, dict) else None) or _result_start(item))
+        except Exception:
+            end = _result_start(item)
+        return max(_result_start(item), end)
+
+    def _result_score(item: Any) -> float:
+        for key in ("rerank_score", "score", "dense_score", "sparse_score"):
+            val = getattr(item, key, None) or (item.get(key) if isinstance(item, dict) else None)
+            if val is not None:
+                try:
+                    return float(val)
+                except Exception:
+                    pass
+        return 0.0
+
+    def _dedupe(items: List[Any]) -> List[DotDict]:
+        merged: List[DotDict] = []
+        seen: set = set()
+        for raw in items:
+            item = _normalize_result(raw)
+            rid = _result_id(item) or f"anon:{len(merged)}:{_result_start(item):.3f}"
+            if rid in seen:
+                continue
+            seen.add(rid)
+            merged.append(item)
+        return merged
+
+    def _filter_modality(items: List[DotDict]) -> List[DotDict]:
+        if not items:
+            return []
+        if speech_timestamp_query:
+            speech_only = [item for item in items if _chunk_type_of(item) != "visual"]
+            return speech_only if speech_only else items
+        if visual_query:
+            visual_only = [item for item in items if _chunk_type_of(item) == "visual"]
+            return visual_only if visual_only else items
+        return items
+
+    def _filter_any_timestamp(items: List[DotDict], window: float) -> List[DotDict]:
+        if not target_timestamps:
+            return items
+        merged: List[DotDict] = []
+        seen: set = set()
+        for ts in target_timestamps:
+            for item in _filter_by_ts(items, ts, window=window):
+                rid = _result_id(item) or f"anon:{_result_start(item):.3f}:{_result_end(item):.3f}"
+                if rid in seen:
+                    continue
+                seen.add(rid)
+                merged.append(item)
+        return merged or items
+
+    def _timestamp_sort_key(item: DotDict):
+        start = _result_start(item)
+        end = _result_end(item)
+        contains = any(start <= ts <= end for ts in target_timestamps) if target_timestamps else False
+        distance = 0.0
+        if target_timestamps:
+            distance = min(
+                0.0 if start <= ts <= end else min(abs(start - ts), abs(end - ts))
+                for ts in target_timestamps
+            )
+        modality_penalty = 0
+        chunk_type = _chunk_type_of(item)
+        if speech_timestamp_query and chunk_type == "visual":
+            modality_penalty = 1
+        if visual_query and chunk_type != "visual":
+            modality_penalty = 1
+        duration_penalty = max(0.0, end - start)
+        return (
+            0 if contains else 1,
+            modality_penalty,
+            round(distance, 6),
+            round(duration_penalty, 6),
+            -_result_score(item),
+        )
+
+    def _merge_exact_time_hits(current: List[DotDict]) -> List[DotDict]:
+        if not target_timestamps or not video_id or not hasattr(store, "get_chunks_by_time_range"):
+            return current
+        exact_hits: List[DotDict] = []
+        for window in ((15.0 if speech_timestamp_query else 20.0), 35.0):
+            batch: List[Any] = []
+            for ts in target_timestamps:
+                try:
+                    batch.extend(store.get_chunks_by_time_range(
+                        video_id=video_id,
+                        start_seconds=max(0.0, ts - window),
+                        end_seconds=ts + window,
+                    ) or [])
+                except Exception:
+                    continue
+            exact_hits = _filter_modality(_filter_any_timestamp(_dedupe(batch), window))
+            if exact_hits:
+                break
+        if not exact_hits:
+            return current
+        return _dedupe(exact_hits + current)
+
     try:
         query_emb = _call(
             embedder,
             ["embed_query", "generate_query", "encode_query"],
             search_query,
         )
-        candidate_top_k = _resolve_search_top_k(top_k, with_vision=True)
-        # Always search with_vision=True so both speech AND visual chunks are
-        # retrieved. This ensures the frontend receives audio chunks for display
-        # even when the user didn't explicitly enable vision mode.
+
+        candidate_top_k = _resolve_search_top_k(top_k, with_vision=semantic_with_vision)
+        visual_top_k = max(4, candidate_top_k // 2)
+
         raw_results = store.search(
             query_embedding=query_emb,
             query=search_query,
             video_id=video_id,
             top_k=candidate_top_k,
-            with_vision=True,
+            with_vision=semantic_with_vision,
         )
-        if not raw_results:
+
+        visual_only: List[Any] = []
+        if semantic_with_vision:
+            try:
+                visual_only = store.search(
+                    query_embedding=query_emb,
+                    query=search_query,
+                    video_id=video_id,
+                    top_k=visual_top_k,
+                    with_vision=True,
+                    chunk_type_filter="visual",
+                )
+            except TypeError:
+                _all_visual = store.search(
+                    query_embedding=query_emb,
+                    query=search_query,
+                    video_id=video_id,
+                    top_k=visual_top_k * 3,
+                    with_vision=True,
+                )
+                visual_only = [
+                    r for r in (_all_visual or [])
+                    if (getattr(r, "chunk_type", None) or (r.get("chunk_type") if isinstance(r, dict) else None) or "speech") == "visual"
+                ][:visual_top_k]
+            except Exception:
+                visual_only = []
+
+        if not raw_results and not visual_only:
             return []
-        results = [_normalize_result(r) for r in raw_results]
-        if reranker is not None and results:
+
+        results = _dedupe(list(raw_results or []) + list(visual_only or []))
+        results = _merge_exact_time_hits(results)
+        results = _filter_modality(results)
+
+        if target_timestamps:
+            tight_window = 18.0 if speech_timestamp_query else 28.0
+            results = _filter_any_timestamp(results, tight_window)
+            results = _filter_modality(results)
+            results = sorted(results, key=_timestamp_sort_key)
+        elif visual_query:
+            visuals = [item for item in results if _chunk_type_of(item) == "visual"]
+            non_visuals = [item for item in results if _chunk_type_of(item) != "visual"]
+            if visuals:
+                results = visuals + non_visuals
+
+        should_rerank = reranker is not None and results and query_intent != "timestamp_lookup"
+        if should_rerank:
             try:
                 rerank_top_k = _resolve_rerank_top_k(top_k, len(results))
                 reranked = _call(
@@ -1029,9 +1304,94 @@ def _do_search_sync(
                     top_k=rerank_top_k,
                 )
                 if reranked:
-                    results = [_normalize_result(r) for r in reranked]
+                    reranked_norm = [_normalize_result(r) for r in reranked]
+                    MIN_RERANK_SCORE_AUDIO = 0.40
+                    MIN_RERANK_SCORE_VISUAL = 0.15
+
+                    def _has_real_rerank(r: Any) -> bool:
+                        strat = str(getattr(r, "strategy", None) or r.get("strategy") or "")
+                        return "+rerank" in strat
+
+                    def _is_visual(r: Any) -> bool:
+                        return _chunk_type_of(r) == "visual"
+
+                    if any(_has_real_rerank(r) for r in reranked_norm):
+                        filtered = [
+                            r for r in reranked_norm
+                            if float(getattr(r, "rerank_score", None) or r.get("rerank_score") or 0)
+                            >= (MIN_RERANK_SCORE_VISUAL if _is_visual(r) else MIN_RERANK_SCORE_AUDIO)
+                        ]
+                        results = filtered if filtered else reranked_norm[:1]
+                    else:
+                        results = reranked_norm
             except Exception as e:
                 logger.warning("reranker failed, keeping order: %s", e)
+
+        if target_timestamps:
+            results = sorted(_filter_modality(results), key=_timestamp_sort_key)
+            final_limit = max(4, min(len(results), top_k or 6))
+            return results[:final_limit]
+
+        if visual_query:
+            visuals = [item for item in results if _chunk_type_of(item) == "visual"]
+            non_visuals = [item for item in results if _chunk_type_of(item) != "visual"]
+            if visuals:
+                results = visuals + non_visuals
+
+        # ── FUZZY FALLBACK for yes_no queries ─────────────────────────────
+        # When the question is yes/no and asks whether something was mentioned,
+        # check if the key entity tokens appear in any retrieved chunk text.
+        # If not, run a phonetic/substring fallback scan over ALL stored chunks.
+        # This catches STT transcription errors (e.g. "Geoffrey" → "Jeffington")
+        # without requiring any hardcoded name lists.
+        if query_intent == "yes_no" and video_id and results:
+            import re as _re2
+            # Extract candidate entity tokens: capitalized words or words after
+            # "mention", "say", "talk about", "discuss" etc.
+            entity_tokens: List[str] = []
+            # Named entity heuristic: capitalized words (length >= 4) in the original query
+            for word in _re2.findall(r"\b[A-Z][a-z]{3,}\b", query):
+                if word.lower() not in {
+                    "does", "did", "the", "speaker", "mention", "talk", "about",
+                    "this", "that", "video", "what", "when", "where", "who", "how",
+                }:
+                    entity_tokens.append(word)
+
+            if entity_tokens:
+                # Check if any token appears in any retrieved chunk text
+                all_retrieved_text = " ".join(
+                    (getattr(r, "text", None) or (r.get("text") if isinstance(r, dict) else None) or "").lower()
+                    for r in results
+                ).lower()
+                missing = [t for t in entity_tokens if t.lower() not in all_retrieved_text]
+
+                if missing and hasattr(store, "fuzzy_text_search"):
+                    # Entity not found in retrieved chunks — run phonetic fallback
+                    logger.info(
+                        "yes_no fuzzy fallback: entity tokens %s not in retrieved chunks, scanning all chunks",
+                        missing,
+                    )
+                    fuzzy_hits = store.fuzzy_text_search(
+                        video_id=video_id,
+                        tokens=missing,
+                        top_k=5,
+                    )
+                    if fuzzy_hits:
+                        # Merge fuzzy hits at the front (they're the most specific evidence)
+                        seen_ids = {
+                            getattr(r, "chunk_id", None) or (r.get("chunk_id") if isinstance(r, dict) else None)
+                            for r in results
+                        }
+                        new_hits = [
+                            r for r in fuzzy_hits
+                            if (getattr(r, "chunk_id", None) or (r.get("chunk_id") if isinstance(r, dict) else None))
+                            not in seen_ids
+                        ]
+                        if new_hits:
+                            logger.info("yes_no fuzzy fallback: injecting %d new chunks", len(new_hits))
+                            results = _dedupe(new_hits + list(results))
+        # ──────────────────────────────────────────────────────────────────
+
         return results
     except Exception as e:
         logger.error("_do_search_sync FAILED: %s\n%s", e, traceback.format_exc())
@@ -1128,16 +1488,45 @@ async def debug_storage(video_id: str):
         return {"error": str(e), "traceback": traceback.format_exc()}
 
 @app.get("/")
-async def serve_ui():
+async def serve_welcome():
+    """Serves the welcome / landing page."""
     ui_file = BASE_DIR / "static" / "index.html"
     if ui_file.exists():
         return FileResponse(path=str(ui_file), media_type="text/html")
     from fastapi.responses import HTMLResponse
-    return HTMLResponse(content=HTML_CONTENT)
+    return HTMLResponse(content="<h1>askVGIA</h1><p>UI not built.</p>")
 
 
 @app.get("/app")
-async def redirect_to_ui():
+@app.get("/app/")
+async def serve_app():
+    """Serves the main application dashboard (new frontend)."""
+    app_file = BASE_DIR / "static" / "app" / "index.html"
+    if app_file.exists():
+        return FileResponse(path=str(app_file), media_type="text/html")
+    # fallback: redirect to welcome
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse(url="/")
+
+
+@app.get("/app/{page:path}")
+async def serve_app_page(page: str):
+    """Serves inner HTML pages of the app dashboard."""
+    # Only serve .html files through this route; assets are served by /app-assets mount
+    if not page.endswith(".html"):
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse(url="/app")
+    app_file = BASE_DIR / "static" / "app" / page
+    # Prevent path traversal
+    try:
+        app_file.resolve().relative_to((BASE_DIR / "static" / "app").resolve())
+    except ValueError:
+        raise HTTPException(status_code=403)
+    if app_file.exists():
+        return FileResponse(path=str(app_file), media_type="text/html")
+    app_index = BASE_DIR / "static" / "app" / "index.html"
+    if app_index.exists():
+        return FileResponse(path=str(app_index), media_type="text/html")
     from fastapi.responses import RedirectResponse
     return RedirectResponse(url="/")
 
@@ -1251,6 +1640,14 @@ async def reindex_video(req: IngestRequest, background_tasks: BackgroundTasks):
             _frame_index.delete_video(video_id) if hasattr(_frame_index, "delete_video") else 0
         except Exception as e:
             logger.warning("clear frames failed: %s", e)
+    # Clear cached chapters so they are rebuilt fresh after re-indexing
+    if _metadata_registry is not None:
+        _rmeta = _metadata_registry.get(video_id)
+        if _rmeta is not None and "chapters" in _rmeta.extra:
+            del _rmeta.extra["chapters"]
+            _rmeta.touch()
+            _metadata_registry.register(_rmeta)
+            logger.info("🗑️  cleared cached chapters for %s", video_id)
     src = Path(video_path)
     dest = DATA_DIR / f"{video_id}{src.suffix}"
     if not dest.exists():
@@ -1333,6 +1730,18 @@ async def list_videos():
         if _metadata_registry is not None:
             meta = _metadata_registry.get(vid_str)
 
+        # Resolve thumbnail: look up the first visual chunk for this video
+        thumbnail_url = None
+        try:
+            if _frame_index is not None and hasattr(_frame_index, "list_frames"):
+                first_frames = _frame_index.list_frames(video_id=vid_str, limit=1)
+                if first_frames:
+                    thumb_chunk_id = first_frames[0].get("chunk_id", "")
+                    if thumb_chunk_id:
+                        thumbnail_url = _public_frame_url(thumb_chunk_id)
+        except Exception:
+            pass
+
         videos.append({
             "video_id": vid_str,
             "filename": video_file.name if video_file else None,
@@ -1342,6 +1751,7 @@ async def list_videos():
             "has_file": video_file is not None,
             "total_chunks": total_chunks,
             "file_url": f"/video/{vid_str}/stream" if video_file else None,
+            "thumbnail_url": thumbnail_url,
             "languages": stats.get("languages", []),
             "speakers": stats.get("speakers", []),
             "filter_tags": stats.get("filter_tags", []),
@@ -1392,16 +1802,72 @@ async def video_info(video_id: str):
 
 
 @app.get("/video/{video_id}/stream")
-async def stream_video(video_id: str):
+async def stream_video(video_id: str, request: Request):
     video_file = _find_video_file(video_id)
     if video_file is None or not video_file.exists():
         raise HTTPException(status_code=404, detail="Video file not found")
+
     media_type, _ = mimetypes.guess_type(str(video_file))
-    return FileResponse(
-        path=str(video_file),
-        media_type=media_type or "video/mp4",
-        filename=video_file.name,
+    media_type = media_type or "video/mp4"
+    file_size = video_file.stat().st_size
+
+    range_header = request.headers.get("range")
+    if not range_header:
+        # No Range header — serve the full file with Accept-Ranges so the browser
+        # knows it can seek without reconnecting.
+        return StreamingResponse(
+            _iter_file(video_file, 0, file_size - 1),
+            status_code=200,
+            media_type=media_type,
+            headers={
+                "Content-Length": str(file_size),
+                "Accept-Ranges": "bytes",
+                "Content-Disposition": f'inline; filename="{video_file.name}"',
+            },
+        )
+
+    # Parse "bytes=start-end"
+    try:
+        range_val = range_header.replace("bytes=", "")
+        parts = range_val.split("-")
+        start = int(parts[0]) if parts[0] else 0
+        end = int(parts[1]) if len(parts) > 1 and parts[1] else file_size - 1
+    except Exception:
+        raise HTTPException(status_code=416, detail="Invalid Range header")
+
+    if start > end or start >= file_size:
+        raise HTTPException(
+            status_code=416,
+            detail="Range Not Satisfiable",
+            headers={"Content-Range": f"bytes */{file_size}"},
+        )
+    end = min(end, file_size - 1)
+    chunk_size = end - start + 1
+
+    return StreamingResponse(
+        _iter_file(video_file, start, end),
+        status_code=206,
+        media_type=media_type,
+        headers={
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Content-Length": str(chunk_size),
+            "Accept-Ranges": "bytes",
+            "Content-Disposition": f'inline; filename="{video_file.name}"',
+        },
     )
+
+
+def _iter_file(path: Path, start: int, end: int, chunk: int = 1 << 20):
+    """Yield chunks of a file between byte positions start and end (inclusive)."""
+    with path.open("rb") as f:
+        f.seek(start)
+        remaining = end - start + 1
+        while remaining > 0:
+            data = f.read(min(chunk, remaining))
+            if not data:
+                break
+            remaining -= len(data)
+            yield data
 
 
 @app.post("/search")
@@ -1429,7 +1895,7 @@ async def ask(req: AskRequest):
     LLM call so the model is fully grounded in the specific video.
 
     CACHE: Before running the full pipeline we check the semantic query
-    cache.  If a sufficiently similar question about the same video was
+    cache.  If a suffisamment similar question about the same video was
     asked before we return the cached answer immediately.  New answers
     are always saved to the cache for future reuse.
     """
@@ -1437,19 +1903,16 @@ async def ask(req: AskRequest):
         raise HTTPException(status_code=503, detail="Embedder or store not available")
 
     loop = asyncio.get_running_loop()
-
-    # Use reformulated question if provided, else original question
     effective_question = req.reformulated_question or req.question
+    llm_question = _expand_query_aliases(effective_question)
 
-    # ── CACHE LOOKUP ──────────────────────────────────────────────────
     if _query_cache is not None and req.use_cache:
         try:
             cached = _query_cache.lookup(
                 question=effective_question,
                 video_id=req.video_id,
             )
-            if cached is not None:
-                # Return cached response immediately — no search, no LLM
+            if cached is not None and not _is_stale_cache_answer(effective_question, cached):
                 cached["question"] = effective_question
                 cached["original_question"] = req.question
                 cached["video_id"] = req.video_id
@@ -1457,31 +1920,88 @@ async def ask(req: AskRequest):
                 return cached
         except Exception as _cache_err:
             logger.warning("QueryCache.lookup failed (ignored): %s", _cache_err)
-    # ─────────────────────────────────────────────────────────────────
 
-    # Step 1: Search
-    search_results: List[DotDict] = await loop.run_in_executor(
+    from core.llm_client import _detect_intent as _detect_query_intent
+
+    _effective_vision = req.vision or (_detect_query_intent(effective_question) == "visual")
+
+    vector_future = loop.run_in_executor(
         _search_executor,
         _do_search_sync,
         effective_question,
         req.video_id,
         req.top_k,
-        req.vision,
+        _effective_vision,
     )
 
-    # v7.0: Fetch video metadata for LLM context injection
-    video_meta = _get_video_metadata_dict(req.video_id)
+    graph_future = None
+    if req.use_graph and graph_search is not None and req.video_id:
+        _graph_mode = getattr(req, "graph_mode", "auto")
+        graph_future = loop.run_in_executor(
+            _search_executor,
+            lambda: graph_search.ask(
+                question=effective_question,
+                mode=_graph_mode,
+                video_id=req.video_id,
+                top_k=req.top_k,
+            ),
+        )
 
-    # Step 2: LLM synthesis
+    search_results: List[DotDict] = await vector_future
+
+    graph_context_text: Optional[str] = None
+    graph_answer_text: str = ""
+    graph_answer_intent: str = "unknown"
+    if graph_future is not None:
+        try:
+            _graph_result = await asyncio.wait_for(asyncio.shield(graph_future), timeout=25.0)
+            if _graph_result:
+                _graph_dict = _graph_result.get("graph") or {}
+                graph_context_text = (
+                    _graph_dict.get("context_text")
+                    or _graph_result.get("graph_context")
+                    or _graph_result.get("context_text")
+                    or ""
+                )
+                graph_answer_text = str(_graph_result.get("answer") or "").strip()
+                graph_answer_intent = str(_graph_result.get("intent") or "unknown")
+                graph_vector_hits = _graph_result.get("vector") or _graph_result.get("results") or []
+                if graph_vector_hits:
+                    existing_ids = {
+                        getattr(r, "chunk_id", None) or (r.get("chunk_id") if isinstance(r, dict) else None)
+                        for r in search_results
+                    }
+                    for hit in graph_vector_hits:
+                        cid = getattr(hit, "chunk_id", None) or (hit.get("chunk_id") if isinstance(hit, dict) else None)
+                        if cid not in existing_ids:
+                            search_results.append(hit)
+                            existing_ids.add(cid)
+        except asyncio.TimeoutError:
+            logger.warning("Graph search exceeded 25s timeout in /ask — proceeding without graph context")
+        except Exception as _graph_err:
+            logger.warning("Graph enrichment in /ask failed (ignored): %s", _graph_err)
+
+    video_meta = _get_video_metadata_dict(req.video_id)
     llm_answer: Optional[Dict[str, Any]] = None
 
-    if req.llm and search_results:
-        if agentic is not None:
+    if req.llm and (search_results or graph_context_text or graph_answer_text):
+        if graph_answer_text and not search_results and not graph_context_text:
+            llm_answer = {
+                "answer": graph_answer_text,
+                "model": "graph_search_fast_path",
+                "used_fallback": False,
+                "intent": graph_answer_intent,
+                "language_hint": req.language_hint or "en",
+                "citations": [],
+                "confidence": 1.0,
+            }
+
+        if llm_answer is None and agentic is not None and search_results and not graph_context_text:
             try:
                 llm_answer = await loop.run_in_executor(
                     _search_executor,
                     _call_agentic_search,
-                    effective_question,
+                    llm_question,
                     search_results,
                     req.video_id,
                     req.language_hint,
@@ -1490,17 +2010,19 @@ async def ask(req: AskRequest):
                 logger.warning("AgenticSearch failed, fallback to llm_client: %s", e)
                 llm_answer = None
 
-        if llm_answer is None and llm_client is not None:
+        if llm_answer is None and llm_client is not None and (search_results or graph_context_text):
             try:
                 llm_answer = await loop.run_in_executor(
                     _search_executor,
-                    llm_client.answer_question,
-                    effective_question,
-                    search_results,
-                    None,
-                    req.video_id,
-                    req.language_hint,
-                    video_meta,
+                    lambda: llm_client.answer_question(
+                        question=llm_question,
+                        search_results=search_results,
+                        preferred_model=None,
+                        video_id=req.video_id,
+                        language_hint=req.language_hint,
+                        video_metadata=video_meta,
+                        graph_context=graph_context_text or "",
+                    ),
                 )
             except Exception as e:
                 logger.error("llm_client failed: %s", e)
@@ -1523,7 +2045,6 @@ async def ask(req: AskRequest):
                 "citations": [],
             }
 
-    # Step 3: Response
     answer_text = None
     if isinstance(llm_answer, dict):
         answer_text = llm_answer.get("answer")
@@ -1540,10 +2061,9 @@ async def ask(req: AskRequest):
         "video_id": req.video_id,
         "confirmed": True,
         "video_metadata": video_meta,
+        "graph_context": graph_context_text or "",
     }
 
-    # ── CACHE SAVE ────────────────────────────────────────────────────
-    # Only cache responses that have a real answer (not error/fallback)
     if (
         _query_cache is not None
         and req.use_cache
@@ -1558,7 +2078,6 @@ async def ask(req: AskRequest):
             )
         except Exception as _cache_save_err:
             logger.warning("QueryCache.save failed (ignored): %s", _cache_save_err)
-    # ─────────────────────────────────────────────────────────────────
 
     return final_response
 
@@ -1578,6 +2097,7 @@ async def ask_stream(req: AskRequest):
         raise HTTPException(status_code=503, detail="Embedder or store not available")
 
     effective_question = req.reformulated_question or req.question
+    llm_question = _expand_query_aliases(effective_question)
 
     # ── CACHE LOOKUP ──────────────────────────────────────────────────
     if _query_cache is not None and req.use_cache:
@@ -1586,7 +2106,7 @@ async def ask_stream(req: AskRequest):
                 question=effective_question,
                 video_id=req.video_id,
             )
-            if cached is not None:
+            if cached is not None and not _is_stale_cache_answer(effective_question, cached):
                 logger.info(
                     "QueryCache stream HIT ✓ | video=%s | q=%r | score=%.3f",
                     req.video_id, effective_question[:60],
@@ -1665,48 +2185,108 @@ async def ask_stream(req: AskRequest):
     # ──────────────────────────────────────────────────────────────────
 
     loop = asyncio.get_running_loop()
-    search_results: List[DotDict] = await loop.run_in_executor(
+
+    # ── PARALLEL RETRIEVAL ────────────────────────────────────────────
+    # Fire vector search AND graph search concurrently so neither blocks
+    # the other.  Graph search previously ran *after* vector search,
+    # adding its full latency (~81 s in the logs) to the critical path.
+    _run = loop.run_in_executor  # shorthand
+
+    # Auto-enable vision search for appearance/clothing/color questions
+    from core.llm_client import _detect_intent as _di
+    _effective_vision = req.vision or (_di(effective_question) == "visual")
+
+    _vector_fut = _run(
         _search_executor,
         _do_search_sync,
-        effective_question, req.video_id, req.top_k, req.vision,
+        effective_question, req.video_id, req.top_k, _effective_vision,
     )
+
+    _graph_fut = None
+    if req.use_graph and graph_search is not None and req.video_id:
+        _graph_mode = getattr(req, "graph_mode", "auto")
+        _graph_fut = _run(
+            _search_executor,
+            lambda: graph_search.ask(
+                question=effective_question,
+                mode=_graph_mode,
+                video_id=req.video_id,
+                top_k=req.top_k,
+            ),
+        )
+
+    # Always await vector search first — it must never be cancelled.
+    # Then await graph search with a hard timeout so slow graph runs
+    # don't block streaming. asyncio.wait_for would cancel both futures
+    # on timeout, so we shield/wrap them independently.
+    _GRAPH_TIMEOUT = 25.0
+    _vector_result = await _vector_fut   # always complete, no timeout
+
+    _graph_result = None
+    if _graph_fut is not None:
+        try:
+            _graph_result = await asyncio.wait_for(
+                asyncio.shield(_graph_fut),   # shield: timeout cancels wait_for wrapper, NOT _graph_fut itself
+                timeout=_GRAPH_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Graph search exceeded %.0fs timeout — proceeding without graph context",
+                _GRAPH_TIMEOUT,
+            )
+            _graph_result = None
+        except Exception as _gex:
+            logger.warning("Graph search failed: %s", _gex)
+            _graph_result = None
+
+    # Unpack vector results (may be an exception if the executor raised)
+    if isinstance(_vector_result, Exception):
+        logger.error("Vector search raised in parallel gather: %s", _vector_result)
+        search_results: List[DotDict] = []
+    else:
+        search_results: List[DotDict] = _vector_result or []
 
     # v7.0: fetch video metadata for context injection
     video_meta = _get_video_metadata_dict(req.video_id)
 
     # ── UNIFIED GRAPH ENRICHMENT ──────────────────────────────────────
-    # When use_graph=True, run graph search in parallel and inject its
-    # context (entities, relations, community summaries) into the LLM.
-    # This replaces the old "graph mode vs stream mode" toggle — now
-    # EVERY question benefits from both vector retrieval AND graph context.
+    # Merge graph context that was fetched in parallel above.
     graph_context_text: Optional[str] = None
-    if req.use_graph and graph_search is not None and req.video_id:
-        try:
-            _gres = await loop.run_in_executor(
-                _search_executor,
-                lambda: graph_search.ask(
-                    question=effective_question,
-                    mode=getattr(req, "graph_mode", "auto"),
-                    video_id=req.video_id,
-                    top_k=req.top_k,
-                ),
-            )
-            graph_context_text = _gres.get("graph_context") or _gres.get("context_text") or ""
-            # Also merge graph's vector hits into search_results (dedup by chunk_id)
-            graph_vector_hits = _gres.get("vector") or _gres.get("results") or []
-            if graph_vector_hits:
-                existing_ids = {getattr(r, "chunk_id", None) or r.get("chunk_id") for r in search_results}
-                for hit in graph_vector_hits:
-                    cid = getattr(hit, "chunk_id", None) or (hit.get("chunk_id") if isinstance(hit, dict) else None)
-                    if cid not in existing_ids:
-                        search_results.append(hit)
-                        existing_ids.add(cid)
-            logger.info(
-                "unified graph context | graph_nodes=%d graph_context_len=%d merged_results=%d",
-                _gres.get("graph_nodes", 0), len(graph_context_text or ""), len(search_results),
-            )
-        except Exception as _graph_err:
-            logger.warning("Graph enrichment in /ask/stream failed (ignored): %s", _graph_err)
+    graph_answer_text: str = ""
+    graph_answer_intent: str = "unknown"
+    if _graph_result is not None:
+        if isinstance(_graph_result, Exception):
+            logger.warning("Graph enrichment in /ask/stream failed (ignored): %s", _graph_result)
+        else:
+            try:
+                _gres = _graph_result
+                # graph_search.ask() returns nodes inside _gres["graph"]
+                # (a GraphSearchResult.as_dict()), not at the top level.
+                _graph_dict = _gres.get("graph") or {}
+                graph_context_text = (
+                    _graph_dict.get("context_text")      # normal path: GraphSearchResult.as_dict()
+                    or _gres.get("graph_context")        # speaker-count fast-path key
+                    or _gres.get("context_text")         # legacy fallback
+                    or ""
+                )
+                graph_answer_text = str(_gres.get("answer") or "").strip()
+                graph_answer_intent = str(_gres.get("intent") or "unknown")
+                _graph_node_count = len(_graph_dict.get("nodes") or [])
+                # Merge graph's vector hits into search_results (dedup by chunk_id)
+                graph_vector_hits = _gres.get("vector") or _gres.get("results") or []
+                if graph_vector_hits:
+                    existing_ids = {getattr(r, "chunk_id", None) or r.get("chunk_id") for r in search_results}
+                    for hit in graph_vector_hits:
+                        cid = getattr(hit, "chunk_id", None) or (hit.get("chunk_id") if isinstance(hit, dict) else None)
+                        if cid not in existing_ids:
+                            search_results.append(hit)
+                            existing_ids.add(cid)
+                logger.info(
+                    "unified graph context | graph_nodes=%d graph_context_len=%d merged_results=%d",
+                    _graph_node_count, len(graph_context_text), len(search_results),
+                )
+            except Exception as _graph_err:
+                logger.warning("Graph enrichment merge failed (ignored): %s", _graph_err)
     # ─────────────────────────────────────────────────────────────────
 
     def _generate():
@@ -1716,50 +2296,71 @@ async def ask_stream(req: AskRequest):
         saved_intent:    str          = ""
         saved_used_fallback: bool     = False
 
-        for sse_chunk in llm_client.stream_answer(
-            effective_question,
-            search_results,
-            language_hint=req.language_hint,
-            video_metadata=video_meta,
-            graph_context=graph_context_text,
-        ):
-            yield sse_chunk
+        if graph_answer_text and not search_results and not graph_context_text:
+            saved_model = "graph_search_fast_path"
+            saved_intent = graph_answer_intent
+            meta = {
+                "model": saved_model,
+                "used_fallback": False,
+                "intent": saved_intent,
+                "language_hint": req.language_hint or "en",
+            }
+            yield "event: meta\n" + "data: " + json.dumps(meta) + "\n\n"
+            for token in re.findall(r".{1,8}", graph_answer_text):
+                accumulated_tokens.append(token)
+                yield "data: " + json.dumps({"token": token}) + "\n\n"
+            yield "data: " + json.dumps({
+                "done": True,
+                "citations": [],
+                "model": saved_model,
+                "used_fallback": False,
+                "intent": saved_intent,
+            }) + "\n\n"
+        else:
+            for sse_chunk in llm_client.stream_answer(
+                llm_question,
+                search_results,
+                language_hint=req.language_hint,
+                video_metadata=video_meta,
+                graph_context=graph_context_text,
+            ):
+                yield sse_chunk
 
-            # ── Parse yielded SSE chunks to rebuild the full answer ──
-            # Chunks are either "event: meta\ndata: {...}\n\n"
-            # or plain "data: {...}\n\n"
-            # We must handle the meta event specially to capture intent.
-            chunk_stripped = sse_chunk.strip()
-            if chunk_stripped.startswith("event: meta"):
-                # Extract the data line from the meta event
-                for line in chunk_stripped.split("\n"):
+                # ── Parse yielded SSE chunks to rebuild the full answer ──
+                # Chunks are either "event: meta\ndata: {...}\n\n"
+                # or plain "data: {...}\n\n"
+                # We must handle the meta event specially to capture intent.
+                chunk_stripped = sse_chunk.strip()
+                if chunk_stripped.startswith("event: meta"):
+                    # Extract the data line from the meta event
+                    for line in chunk_stripped.split("\n"):
+                        line = line.strip()
+                        if line.startswith("data: "):
+                            try:
+                                meta_obj = json.loads(line[6:])
+                                saved_intent = meta_obj.get("intent", "") or ""
+                            except Exception:
+                                pass
+                    continue
+
+                for line in sse_chunk.split("\n"):
                     line = line.strip()
-                    if line.startswith("data: "):
-                        try:
-                            meta_obj = json.loads(line[6:])
-                            saved_intent = meta_obj.get("intent", "") or ""
-                        except Exception:
-                            pass
-                continue
-
-            for line in sse_chunk.split("\n"):
-                line = line.strip()
-                if not line.startswith("data: "):
-                    continue
-                try:
-                    obj = json.loads(line[6:])
-                except Exception:
-                    continue
-                token = obj.get("token", "")
-                if obj.get("done"):
-                    saved_citations      = obj.get("citations", [])
-                    saved_model          = obj.get("model", "")
-                    saved_used_fallback  = bool(obj.get("used_fallback", False))
-                    # intent may also arrive in the done event
-                    if obj.get("intent"):
-                        saved_intent = obj.get("intent", "")
-                elif token:
-                    accumulated_tokens.append(token)
+                    if not line.startswith("data: "):
+                        continue
+                    try:
+                        obj = json.loads(line[6:])
+                    except Exception:
+                        continue
+                    token = obj.get("token", "")
+                    if obj.get("done"):
+                        saved_citations      = obj.get("citations", [])
+                        saved_model          = obj.get("model", "")
+                        saved_used_fallback  = bool(obj.get("used_fallback", False))
+                        # intent may also arrive in the done event
+                        if obj.get("intent"):
+                            saved_intent = obj.get("intent", "")
+                    elif token:
+                        accumulated_tokens.append(token)
 
         # ── EMIT RESULTS EVENT so frontend gets all audio+visual chunks ──
         # The LLM citations only contain items used for generation (often
@@ -2159,11 +2760,16 @@ async def graph_enrich_video(video_id: str):
     """
     if graph_store is None:
         raise HTTPException(status_code=503, detail="GraphStore not available")
-    if video_store is None:
+    if store is None:
         raise HTTPException(status_code=503, detail="VideoStore not available")
+    # FIX-1: strip whitespace that may sneak in via URL encoding
+    # (e.g. POST /graph/enrich/%205d92d66e_one has a leading space)
+    video_id = video_id.strip()
+    if not video_id:
+        raise HTTPException(status_code=422, detail="video_id must not be empty")
     try:
         stats = graph_store.enrich_from_video_store(
-            video_store=video_store, video_id=video_id,
+            video_store=store, video_id=video_id,
         )
         graph_store.save()
         return {"video_id": video_id, **stats}
@@ -2174,13 +2780,13 @@ async def graph_enrich_video(video_id: str):
 @app.post("/graph/enrich_all")
 async def graph_enrich_all():
     """Enrich speaker nodes for ALL videos already in the store."""
-    if graph_store is None or video_store is None:
+    if graph_store is None or store is None:
         raise HTTPException(status_code=503, detail="GraphStore or VideoStore not available")
     results = {}
-    for vid in video_store.list_videos():
+    for vid in store.list_videos():
         try:
             stats = graph_store.enrich_from_video_store(
-                video_store=video_store, video_id=vid,
+                video_store=store, video_id=vid,
             )
             results[vid] = stats
         except Exception as e:
@@ -2728,6 +3334,136 @@ async def discover_videos(q: str = "", limit: int = 8, top_k: int = 30):
     return {"query": q, "count": len(output), "videos": output}
 
 
+@app.get("/video/{video_id}/chapters")
+async def get_video_chapters(video_id: str):
+    """
+    Build chapters from indexed speech chunks by grouping them into
+    time windows (~60 s each). Each chapter gets:
+      - index, title (from topics/keywords or auto-generated),
+        start_time, end_time, summary (first ~200 chars of text),
+        thumbnail_url (nearest visual frame if available).
+    Falls back gracefully when chunks / frames aren't available.
+    Chapters are cached in VideoMetadata.extra["chapters"] so they are
+    built only once and returned instantly on subsequent requests.
+    """
+    if store is None:
+        return {"video_id": video_id, "chapters": []}
+
+    # ── 0. Return cached chapters if already built ───────────────────
+    if _metadata_registry is not None:
+        _cached_meta = _metadata_registry.get(video_id)
+        if _cached_meta is not None:
+            _cached_chapters = _cached_meta.extra.get("chapters")
+            if _cached_chapters:
+                return {"video_id": video_id, "chapters": _cached_chapters, "cached": True}
+
+    # ── 1. Collect all speech chunks sorted by time ──────────────────
+    raw_chunks: List[Any] = []
+
+    # Primary: use get_all_chunks_for_video (no embedding required)
+    fn = getattr(store, "get_all_chunks_for_video", None)
+    if callable(fn):
+        try:
+            raw_chunks = fn(video_id=video_id, speech_only=False) or []
+        except Exception:
+            pass
+
+    # Secondary: try legacy method names some store implementations may expose
+    if not raw_chunks:
+        for method in ["get_chunks", "list_chunks", "get_video_chunks"]:
+            fn = getattr(store, method, None)
+            if callable(fn):
+                try:
+                    raw_chunks = fn(video_id=video_id) or []
+                    if raw_chunks:
+                        break
+                except Exception:
+                    pass
+
+    speech_chunks = []
+    for c in raw_chunks:
+        ct = (c.get("chunk_type") if isinstance(c, dict) else getattr(c, "chunk_type", "speech")) or "speech"
+        if ct == "visual":
+            continue
+        st = float((c.get("start_time") if isinstance(c, dict) else getattr(c, "start_time", 0)) or 0)
+        et = float((c.get("end_time")   if isinstance(c, dict) else getattr(c, "end_time",   st + 30)) or st + 30)
+        tx = (c.get("text") or c.get("content")) if isinstance(c, dict) else (getattr(c, "text", "") or getattr(c, "content", ""))
+        speech_chunks.append({"start": st, "end": et, "text": (tx or "").strip()})
+
+    speech_chunks.sort(key=lambda x: x["start"])
+
+    if not speech_chunks:
+        return {"video_id": video_id, "chapters": []}
+
+    # ── 2. Group into ~60-second windows ────────────────────────────
+    WINDOW = 60.0
+    groups: List[dict] = []
+    cur: Optional[dict] = None
+    for chunk in speech_chunks:
+        if cur is None or chunk["start"] >= cur["start"] + WINDOW:
+            if cur:
+                groups.append(cur)
+            cur = {"start": chunk["start"], "end": chunk["end"], "texts": [chunk["text"]]}
+        else:
+            cur["end"] = max(cur["end"], chunk["end"])
+            if chunk["text"]:
+                cur["texts"].append(chunk["text"])
+    if cur:
+        groups.append(cur)
+
+    # ── 3. Pull metadata topics for chapter titles ───────────────────
+    meta_topics: List[str] = []
+    if _metadata_registry is not None:
+        m = _metadata_registry.get(video_id)
+        if m:
+            meta_topics = (m.topics or m.keywords or [])
+
+    # ── 4. Pull visual frames for thumbnails ─────────────────────────
+    visual_frames: List[dict] = []
+    if _frame_index is not None and hasattr(_frame_index, "list_frames"):
+        try:
+            visual_frames = _frame_index.list_frames(video_id=video_id, limit=200)
+        except Exception:
+            pass
+    visual_frames.sort(key=lambda f: float(f.get("timestamp") or 0))
+
+    def nearest_frame_url(t: float) -> Optional[str]:
+        """Return the thumbnail_url of the visual frame closest to time t."""
+        if not visual_frames:
+            return None
+        best = min(visual_frames, key=lambda f: abs(float(f.get("timestamp") or 0) - t))
+        cid = best.get("chunk_id", "")
+        return _public_frame_url(cid) if cid else None
+
+    # ── 5. Build chapter objects ─────────────────────────────────────
+    chapters = []
+    for i, g in enumerate(groups):
+        topic = meta_topics[i] if i < len(meta_topics) else None
+        combined_text = " ".join(g["texts"])
+        if not topic:
+            # Auto-title: first 60 chars of the chunk text
+            topic = combined_text[:60].rstrip() + ("…" if len(combined_text) > 60 else "")
+        summary_text = combined_text[:200].rstrip() + ("…" if len(combined_text) > 200 else "")
+        chapters.append({
+            "index": i + 1,
+            "title": topic or f"Chapter {i + 1}",
+            "start_time": g["start"],
+            "end_time": g["end"],
+            "summary": summary_text,
+            "thumbnail_url": nearest_frame_url(g["start"]),
+        })
+
+    # ── 6. Persist chapters into metadata for instant future loads ───
+    if _metadata_registry is not None and chapters:
+        _meta_to_update = _metadata_registry.get(video_id)
+        if _meta_to_update is not None:
+            _meta_to_update.extra["chapters"] = chapters
+            _meta_to_update.touch()
+            _metadata_registry.register(_meta_to_update)
+
+    return {"video_id": video_id, "chapters": chapters}
+
+
 @app.get("/video/{video_id}/metadata")
 async def get_video_metadata(video_id: str):
     """
@@ -2761,7 +3497,7 @@ async def patch_video_metadata(video_id: str, patch: VideoMetadataPatch):
     if patch.topics is not None:
         meta.topics = patch.topics
     meta.touch()
-    _metadata_registry.register(meta, save=True)
+    _metadata_registry.register(meta)
     logger.info("Patched metadata for %s: %s", video_id, patch.model_dump(exclude_none=True))
     return meta.to_dict()
 
@@ -2806,6 +3542,7 @@ def _get_video_metadata_dict(video_id: Optional[str]) -> Optional[Dict[str, Any]
     """
     v7.0: Fetch video metadata for LLM context injection.
     Returns a dict with title, summary, domain, keywords, topics, language.
+    Also surfaces chapters from extra to top-level so llm_client can inject them.
     """
     if not video_id or _metadata_registry is None:
         return None
@@ -2813,7 +3550,13 @@ def _get_video_metadata_dict(video_id: Optional[str]) -> Optional[Dict[str, Any]
         meta = _metadata_registry.get(video_id)
         if meta is None:
             return None
-        return meta.to_dict()
+        d = meta.to_dict()
+        # Surface chapters from extra so _build_video_context_block can use them
+        if "chapters" not in d and isinstance(d.get("extra"), dict):
+            chapters = d["extra"].get("chapters")
+            if chapters:
+                d["chapters"] = chapters
+        return d
     except Exception as e:
         logger.warning("_get_video_metadata_dict(%s) failed: %s", video_id, e)
         return None
@@ -2878,6 +3621,77 @@ async def cache_clear_all():
         n = conn.execute("SELECT changes()").fetchone()[0]
     logger.info("QueryCache wiped (%d entries removed)", n)
     return {"deleted_entries": n, "status": "cache cleared"}
+
+
+# ── Global shared history ────────────────────────────────────────────
+
+_HISTORY_FILE = BASE_DIR / "data" / "faiss_store" / "global_history.json"
+_HISTORY_MAX  = 500          # keep at most this many entries
+_HISTORY_TTL  = 3 * 24 * 3600  # 3 days in seconds
+_history_lock = __import__("asyncio").Lock()
+
+def _history_load() -> list:
+    try:
+        if _HISTORY_FILE.exists():
+            return __import__("json").loads(_HISTORY_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return []
+
+def _history_save(items: list) -> None:
+    _HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _HISTORY_FILE.write_text(__import__("json").dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+
+def _history_purge(items: list) -> list:
+    cutoff = __import__("time").time() - _HISTORY_TTL
+    return [i for i in items if i.get("ts", 0) > cutoff]
+
+
+@app.get("/history")
+async def history_list():
+    """Return all global history entries (TTL-purged)."""
+    async with _history_lock:
+        items = _history_purge(_history_load())
+        _history_save(items)
+    return {"entries": items}
+
+
+@app.post("/history")
+async def history_add(payload: dict):
+    """Append one entry to the global history."""
+    import time, uuid
+    entry = {
+        "id":         str(uuid.uuid4()),
+        "ts":         time.time(),
+        "videoId":    payload.get("videoId", ""),
+        "videoTitle": payload.get("videoTitle", ""),
+        "question":   payload.get("question", ""),
+        "answer":     payload.get("answer", ""),
+    }
+    async with _history_lock:
+        items = _history_purge(_history_load())
+        items.insert(0, entry)
+        if len(items) > _HISTORY_MAX:
+            items = items[:_HISTORY_MAX]
+        _history_save(items)
+    return {"status": "ok", "entry": entry}
+
+
+@app.delete("/history")
+async def history_clear():
+    """Wipe all global history."""
+    async with _history_lock:
+        _history_save([])
+    return {"status": "ok"}
+
+
+@app.delete("/history/{entry_id}")
+async def history_delete_one(entry_id: str):
+    """Delete a single history entry by id."""
+    async with _history_lock:
+        items = [i for i in _history_load() if i.get("id") != entry_id]
+        _history_save(items)
+    return {"status": "ok"}
 
 
 # ── HTML fallback ────────────────────────────────────────────────────

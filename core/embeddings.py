@@ -646,7 +646,7 @@ class QueryExpander:
                 ]
                 if small_models:
                     # Préférer les petits modèles
-                    for preferred in ("llama3.2:3b", "llama3.2:1b", "phi", "gemma"):
+                    for preferred in ("qwen3.5:2b", "qwen3.5", "qwen", "llama3.2:3b", "llama3.2:1b", "phi", "gemma"):
                         for m in small_models:
                             if preferred in m.lower():
                                 self._model_name = m

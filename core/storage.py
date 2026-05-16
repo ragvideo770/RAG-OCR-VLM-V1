@@ -1045,7 +1045,7 @@ class VideoStore:
                     "start_time": self._get(chunk, "start_time", 0.0),
                     "end_time": self._get(chunk, "end_time", 0.0),
                     "language": language,
-                    "speaker": str(self._get(chunk, "speaker", "unknown")),
+                    "speaker": str(self._get(chunk, "speaker", "SPEAKER_00") or "SPEAKER_00"),
                     "topic": str(self._get(chunk, "topic", "general")),
                     "chunk_type": str(self._get(chunk, "chunk_type", "speech")),
                     "key_points": self._get(chunk, "key_points", []) or [],
@@ -1352,6 +1352,74 @@ class VideoStore:
                                               dense_score=0.0, sparse_score=0.0,
                                               strategy="full_scan"))
         results.sort(key=lambda r: (r.start_time or 0.0))
+        return results
+
+    def fuzzy_text_search(
+        self,
+        video_id: str,
+        tokens: List[str],
+        top_k: int = 5,
+        min_token_len: int = 4,
+    ) -> List["SearchResult"]:
+        """
+        Phonetic / fuzzy substring search over all stored chunk texts for a video.
+
+        This is the STT-error fallback: when a yes/no query contains a name or
+        entity that doesn't appear literally in any retrieved chunk, we scan all
+        chunks for phonetically similar substrings.
+
+        Strategy (no external library needed):
+        1. For each query token (length >= min_token_len), generate candidate
+           prefixes and suffixes (first 4 chars, last 4 chars).
+        2. Score each chunk by how many of those sub-patterns appear in its text.
+        3. Return top_k chunks sorted by score descending.
+
+        This catches corruption like "Geoffrey" → "Jeffington" because both share
+        the substring "jeff" / "eff" and the 4-char prefix overlap.
+        """
+        chunk_ids = self._video_chunks.get(video_id, set())
+        if not chunk_ids or not tokens:
+            return []
+
+        # Build match patterns: for each token, take 4-char prefix and 4-char suffix
+        patterns: List[str] = []
+        for tok in tokens:
+            t = tok.lower().strip(".,!?\"'")
+            if len(t) < min_token_len:
+                continue
+            patterns.append(t[:4])           # first 4 chars
+            if len(t) >= 6:
+                patterns.append(t[-4:])      # last 4 chars
+            patterns.append(t)               # exact (may appear verbatim)
+
+        if not patterns:
+            return []
+
+        # Deduplicate patterns
+        patterns = list(dict.fromkeys(patterns))
+
+        scored: List[tuple] = []
+        for cid in chunk_ids:
+            meta = self._meta.get(cid, {})
+            if meta.get("chunk_type", "speech") != "speech":
+                continue
+            text = (meta.get("text") or meta.get("search_text") or "").lower()
+            if not text:
+                continue
+            score = sum(1 for p in patterns if p in text)
+            if score > 0:
+                scored.append((cid, score))
+
+        scored.sort(key=lambda x: -x[1])
+        results = []
+        for cid, score in scored[:top_k]:
+            results.append(self._to_search_result(
+                cid,
+                score=min(1.0, score / max(len(patterns), 1)),
+                dense_score=0.0,
+                sparse_score=0.0,
+                strategy="fuzzy_text",
+            ))
         return results
 
     def list_videos(self, limit: int = 1000) -> List[str]:

@@ -1,40 +1,50 @@
-# core/llm_client.py  — v6.0 (VIDEO-AWARE CONTEXT + STREAMING IMPROVED)
+# core/llm_client.py  — v7.0 (MULTI-TIMESTAMP + CONVERSATION HISTORY + CONFIDENCE SCORING)
 # ═══════════════════════════════════════════════════════════════════════
 #
-#  v6.0 IMPROVEMENTS:
-#    VIDEO-AWARE-1  synthesize_answer() now accepts video_metadata dict
-#                   containing title, summary, domain, keywords, topics.
-#                   This is injected as a "video overview" block at the
-#                   top of the user prompt so the LLM understands the
-#                   full context of the video before reading chunks.
+#  v7.0 NEW FIXES:
 #
-#    VIDEO-AWARE-2  New _build_video_context_block() helper — formats
-#                   the video overview cleanly in all 3 languages.
+#    MULTI-TS-1     _extract_timestamp_seconds() replaced by
+#                   _extract_all_timestamps() which returns a LIST of
+#                   all timestamps found in the question (not just the
+#                   first). Enables answers to multi-part questions like
+#                   "what happened at 2:00 and 5:30?".
 #
-#    VIDEO-AWARE-3  stream_answer() also accepts video_metadata —
-#                   the streaming path and blocking path are now identical
-#                   in quality; neither is a second-class citizen.
+#    MULTI-TS-2     synthesize_answer() and stream_answer() now merge
+#                   results from ALL requested timestamps, deduplicated,
+#                   then sorted chronologically before sending to the LLM.
 #
-#    VIDEO-AWARE-4  _build_system_prompt() upgraded: the LLM is now
-#                   explicitly told to reason as "someone who has watched
-#                   this specific video", not a generic video analyst.
-#                   The video title + domain are embedded in the system
-#                   prompt for maximum grounding.
+#    MULTI-TS-3     _build_user_prompt() coverage_note lists ALL
+#                   requested timestamps so the LLM knows exactly which
+#                   moments to address.
 #
-#    VIDEO-AWARE-5  max_items 5 → 8 for better coverage, num_predict
-#                   384 → 512 for fuller answers.
+#    CONV-1         ConversationTurn dataclass — holds one Q&A pair with
+#                   optional intent + language metadata.
 #
-#    STREAM-1       stream_answer() now sends a metadata SSE preamble
-#                   (event:meta) before the first token so the frontend
-#                   can show the video title / intent / language while
-#                   tokens are still streaming.
+#    CONV-2         synthesize_answer() and stream_answer() accept an
+#                   optional conversation_history: List[ConversationTurn].
+#                   The last N turns (default 3) are injected into the
+#                   Ollama messages list as real assistant/user turns so
+#                   the LLM can resolve pronouns and follow-up references.
 #
-#  Previous fixes kept:
-#    BUG-5  stream_answer() with Ollama stream:true NDJSON
-#    FIX-1  think=false for Qwen3/3.5
-#    FIX-2  Single LLM call, no retry
-#    FIX-3  Relaxed quality validation
-#    FIX-4  max_items, text truncation
+#    CONV-3         _build_history_messages() helper — formats history
+#                   into Ollama message dicts, capped at max_turns to
+#                   stay within the context window.
+#
+#    CONF-1         _confidence_score() — computes a 0-1 score from
+#                   the top citation's relevance and how many citations
+#                   were found. Low score → uncertain answer.
+#
+#    CONF-2         _postprocess_answer() now appends a natural-language
+#                   uncertainty disclaimer when confidence < LOW_CONF_THRESHOLD
+#                   (0.35). The LLM answer is kept but the user is told
+#                   it may not be accurate.
+#
+#    CONF-3         _extractive_fallback() also carries a confidence score
+#                   so the UI can decide whether to show a "low confidence"
+#                   badge even on fallback answers.
+#
+#  v6.0 improvements kept (VIDEO-AWARE-1..5, STREAM-1)
+#  Previous fixes kept: BUG-5, FIX-1..4, and all 9 fixes from v6.1
 #
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -63,10 +73,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_TIMEOUT = 300
-DEFAULT_NUM_PREDICT = 512          # v6.0: 384 → 512
+DEFAULT_NUM_PREDICT = 384          # v6.0: 384 → 512 → back to 384: tighter budget = faster generation
 DEFAULT_TEMPERATURE = 0.3
 DEFAULT_TOP_P = 0.85
-DEFAULT_REPEAT_PENALTY = 1.15
+DEFAULT_REPEAT_PENALTY = 1.05  # lower = more natural sentence flow
 
 PREFERRED_MODEL_PRIORITY = [
      "qwen3.5:2b", "qwen3:4b", "qwen3:8b", "qwen3:1.7b",
@@ -103,6 +113,18 @@ LIST_PATTERNS = [
     r"\bكم\b", r"\bعدد\b",
 ]
 
+# Speaker-count / diarization questions (checked before LIST to get richer prompt)
+SPEAKER_PATTERNS = [
+    r"\bhow many (speaker|person|people|voice)\b",
+    r"\bnumber of (speaker|person|people|voice)\b",
+    r"\bcount.*speaker\b",
+    r"\bcombien.*interlocuteur\b", r"\bcombien.*personne\b",
+    # Arabic
+    r"كم\s*(من\s*)?(متحدث|متحدثون|متحدثين|شخص|أشخاص|صوت|أصوات)",
+    r"عدد\s*(المتحدثين|الأشخاص|الأصوات)",
+    r"كم\s*(شخص|متحدث|صوت)\b",
+]
+
 TRANSLATE_PATTERNS = [
     r"\btranslat\b", r"\btraduction\b", r"\bترجم\b", r"\bترجمة\b",
     r"\bin arabic\b", r"\bin french\b", r"\bin english\b",
@@ -126,6 +148,18 @@ YES_NO_PATTERNS = [
     r"^هل\b",
 ]
 
+# Visual appearance questions — answered from frames, not speech
+VISUAL_PATTERNS = [
+    r"\bwear\b", r"\bwearing\b", r"\bwore\b", r"\boutfit\b",
+    r"\bdress\b", r"\bdressed\b", r"\bclothes\b", r"\bclothing\b",
+    r"\bshirt\b", r"\bjacket\b", r"\bsuit\b", r"\bcostume\b",
+    r"\bappear\b", r"\bappearance\b", r"\blooks? like\b",
+    r"\bhair\b", r"\bglasses\b", r"\bbeard\b",
+    r"\bcolor\b", r"\bcolou?r\b",
+    r"\bred\b.*\b(dress|shirt|outfit|jacket|clothes)\b",
+    r"\b(dress|shirt|outfit|jacket|clothes)\b.*\bred\b",
+]
+
 SUMMARY_PATTERNS = [
     r"\bsummar\b", r"\boverall\b", r"\babout\b", r"\bmain\b",
     r"\btopic\b", r"\btheme\b", r"\bexplain\b", r"\bdescribe\b",
@@ -147,6 +181,20 @@ class LLMAnswer:
     intent: str
     language_hint: str
     raw: Optional[Dict[str, Any]] = None
+    confidence: float = 1.0          # CONF-1: 0.0–1.0 answer confidence score
+
+
+# CONV-1: Represents one prior Q&A turn for conversation history
+@dataclass
+class ConversationTurn:
+    question: str
+    answer: str
+    intent: str = "factual"
+    language_hint: str = "en"
+
+
+# CONF-1: Answers below this threshold get an uncertainty disclaimer appended
+LOW_CONF_THRESHOLD = 0.22   # was 0.35 — lower to avoid false positives on paraphrased questions
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -372,12 +420,6 @@ def _inject_primary_timestamp(text: str, exact_ts: str, language_hint: str) -> s
         }.get(language_hint, f"The exact timestamp is [{exact_ts}].\n")
         updated = prefix + updated
     return updated
-    if isinstance(kp, list):
-        return [str(x).strip() for x in kp if str(x).strip()]
-    if isinstance(kp, str):
-        lines = [x.strip("-• \t\r\n") for x in kp.splitlines()]
-        return [x for x in lines if x]
-    return []
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -445,38 +487,63 @@ _TS_PATTERNS = [
     r"(\d+)\s*(?:seconds?|sec)\b",
 ]
 
-def _extract_timestamp_seconds(question: str) -> Optional[float]:
+def _extract_all_timestamps(question: str) -> List[float]:
     """
-    Extract a timestamp (in seconds) from a question like:
-    'what was said at 1:23', 'what happened in the min 00:23', 'at minute 2'
-    Returns None if no timestamp found.
+    MULTI-TS-1: Extract ALL timestamps from a question as a sorted list of seconds.
+    Handles questions like "what happened at 2:00 and at 5:30?" → [120.0, 330.0]
+    Returns empty list if none found.
     """
     q = question.strip()
+    found: List[float] = []
+    seen_positions: List[Tuple[int, int]] = []   # track match spans to avoid double-counting
+
     for pat in _TS_PATTERNS:
-        m = re.search(pat, q, re.IGNORECASE)
-        if m:
+        for m in re.finditer(pat, q, re.IGNORECASE):
+            # Skip if this span overlaps one we already captured
+            start_pos, end_pos = m.span()
+            overlap = any(
+                not (end_pos <= s or start_pos >= e)
+                for s, e in seen_positions
+            )
+            if overlap:
+                continue
             raw = m.group(1).strip()
-            # Parse HH:MM:SS or MM:SS
+            seconds: Optional[float] = None
             if ":" in raw:
                 parts = raw.split(":")
                 try:
-                    parts = [int(p) for p in parts]
-                    if len(parts) == 2:
-                        return float(parts[0] * 60 + parts[1])
-                    elif len(parts) == 3:
-                        return float(parts[0] * 3600 + parts[1] * 60 + parts[2])
+                    parts_int = [int(p) for p in parts]
+                    if len(parts_int) == 2:
+                        seconds = float(parts_int[0] * 60 + parts_int[1])
+                    elif len(parts_int) == 3:
+                        seconds = float(parts_int[0] * 3600 + parts_int[1] * 60 + parts_int[2])
                 except ValueError:
                     pass
             else:
                 try:
                     val = float(raw)
-                    # heuristic: if the pattern is "min X" → multiply by 60
                     if re.search(r"min(?:ute)?s?", pat, re.IGNORECASE):
-                        return val * 60.0
-                    return val
+                        seconds = val * 60.0
+                    else:
+                        seconds = val
                 except ValueError:
                     pass
-    return None
+            if seconds is not None:
+                found.append(seconds)
+                seen_positions.append((start_pos, end_pos))
+
+    # Deduplicate and sort
+    unique = sorted(set(found))
+    return unique
+
+
+def _extract_timestamp_seconds(question: str) -> Optional[float]:
+    """
+    Backward-compatible single-timestamp extractor.
+    Returns the FIRST timestamp found, or None.
+    """
+    ts_list = _extract_all_timestamps(question)
+    return ts_list[0] if ts_list else None
 
 
 def _filter_results_by_timestamp(
@@ -511,6 +578,14 @@ def _detect_intent(question: str) -> str:
     for p in TRANSLATE_PATTERNS:
         if re.search(p, q):
             return "translate"
+    # Speaker-count questions — must come before list so كم متحدث → speaker not list
+    for p in SPEAKER_PATTERNS:
+        if re.search(p, q):
+            return "speaker"
+    # Visual appearance questions — must come before yes_no so "did she wear red?" → visual
+    for p in VISUAL_PATTERNS:
+        if re.search(p, q):
+            return "visual"
     for p in YES_NO_PATTERNS:
         if re.search(p, q):
             return "yes_no"
@@ -542,7 +617,7 @@ def _make_citation(result: Any, question: Optional[str] = None) -> Dict[str, Any
     chunk_type = _get(result, "chunk_type", "speech") or "speech"
 
     precise_span = None
-    if question and chunk_type == "speech" and _detect_intent(question) == "temporal":
+    if question and chunk_type == "speech" and _detect_intent(question) in ("temporal", "timestamp_lookup"):
         precise_span = _find_precise_span(result, question)
         if precise_span is not None:
             start = precise_span.get("start_time", chunk_start)
@@ -589,6 +664,108 @@ def _normalize_relevance_score(result: Any) -> float:
     return 1.0 / (1.0 + math.exp(-score))
 
 
+
+# ─────────────────────────────────────────────────────────────────────
+# NOISE FILTER: drop ads, sponsors, intros before they reach the LLM
+# ─────────────────────────────────────────────────────────────────────
+
+_NOISE_PATTERNS = [
+    # Channel intros / outros only — these are never content
+    r"don't forget to (like|subscribe|hit the bell)",
+    r"subscribe (to|for)",
+    r"hit the (like|bell|subscribe)",
+    r"smash (the )?like",
+    r"see you (in the next|next time|tomorrow)",
+    r"thanks? for watching",
+    r"thanks? for tuning in",
+]
+
+# Patterns that signal the chunk IS the content the user may be asking about.
+# If the question overlaps with these, we must NOT filter the chunk — the user
+# is specifically asking about the guide / sponsored segment.
+_CONTENT_QUESTION_SIGNALS = re.compile(
+    r"(guide|cash|money|earn|income|monetize|monetise|agent skill|ai skill|"
+    r"roi|value.based|pricing|automation|sponsor|ad\b|advertis)",
+    re.IGNORECASE,
+)
+
+_NOISE_RE = re.compile(
+    "|".join(_NOISE_PATTERNS),
+    re.IGNORECASE,
+)
+
+# Patterns that make a chunk noise ONLY when the question is not about them
+_SOFT_NOISE_PATTERNS = re.compile(
+    r"(cold hard cash|make money|monetize|turn .{0,30} into (cash|money|income)|"
+    r"earn .{0,30} per (month|week|day)|income stream|"
+    r"this video is sponsored|sponsored by|brought to you by|"
+    r"use code .{2,20} for|discount code|promo code|affiliate link|"
+    r"link in (the )?description|link in (the )?bio|"
+    r"hubspot|skillshare|squarespace|nord ?vpn|expressvpn|betterhelp|"
+    r"curiosity ?stream|brilliant\.org|"
+    r"(this|the) guide (is|covers|shows|lays out)|"
+    r"lays out (five|5|four|4|three|3|six|6) (real )?paths|"
+    r"five real paths|the title undersells|tactical(ly)?|"
+    r"welcome to (my channel|the channel|silicon valley|this podcast|our podcast)|"
+    r"hello[,\s]+ everyone[,\s]+(welcome|today))",
+    re.IGNORECASE,
+)
+
+def _is_noise_chunk(result: Any, question: Optional[str] = None) -> bool:
+    """Return True if this chunk is noise (channel intro/outro/ad) that the user
+    is NOT asking about.
+
+    Hard noise (like/subscribe CTAs) is always filtered.
+    Soft noise (sponsor segments, money guides) is filtered ONLY when the
+    question does not signal the user is asking about that content.
+    """
+    text = (_result_text(result) or "").strip()
+    if not text:
+        return False
+    # Always drop hard noise (like/subscribe CTAs — never relevant)
+    if _NOISE_RE.search(text):
+        return True
+    # Soft noise: only drop if the question is NOT asking about it
+    if _SOFT_NOISE_PATTERNS.search(text):
+        q = (question or "").strip()
+        if q and _CONTENT_QUESTION_SIGNALS.search(q):
+            # The user IS asking about this segment — keep it
+            return False
+        return True
+    return False
+
+def _proximity_boosted_score(result: Any, target_seconds: float) -> float:
+    """
+    PROX-1: Blend relevance score with a proximity bonus so chunks
+    physically close to the requested timestamp always outrank distant
+    chunks — even if the distant chunk has better keyword overlap.
+
+    Formula:
+        final = relevance * RELEVANCE_WEIGHT + proximity * PROXIMITY_WEIGHT
+
+    proximity = 1.0 when the chunk contains the exact second,
+                decays to 0.0 at PROXIMITY_HALF_LIFE seconds away.
+    """
+    RELEVANCE_WEIGHT  = 0.20
+    PROXIMITY_WEIGHT  = 0.80
+    PROXIMITY_HALF_LIFE = 10.0   # seconds at which proximity bonus = 0.5 (was 20 s)
+
+    relevance = _normalize_relevance_score(result)
+
+    start = _safe_float(_get(result, "start_time") or _get(result, "start"), 0.0)
+    end   = _safe_float(_get(result, "end_time")   or _get(result, "end"),   start + 30.0)
+
+    # Distance = 0 if target falls inside the chunk, else gap to nearest edge
+    if start <= target_seconds <= end:
+        distance = 0.0
+    else:
+        distance = min(abs(target_seconds - start), abs(target_seconds - end))
+
+    proximity = 1.0 / (1.0 + distance / PROXIMITY_HALF_LIFE)
+
+    return relevance * RELEVANCE_WEIGHT + proximity * PROXIMITY_WEIGHT
+
+
 def _select_results_for_prompt(
         results: List[Any],
         *,
@@ -598,57 +775,142 @@ def _select_results_for_prompt(
     if not results:
         return []
 
-    ranked = sorted(results, key=_score_of, reverse=True)
-    hard_cap = max_items if max_items is not None else 12
+    intent = _detect_intent(question or "")
+
+    # PROX-1: For timestamp_lookup, extract ALL requested timestamps
+    # and pre-filter + re-rank using proximity-boosted scores.
+    all_target_ts = _extract_all_timestamps(question or "") if intent == "timestamp_lookup" else []
+
+    if intent == "timestamp_lookup" and all_target_ts:
+        # Window filter: keep only chunks within 20 s of ANY requested timestamp.
+        # Tight window = only what was actually said at that moment, not nearby topics.
+        # We try 20 s first; if empty (sparse transcript), we widen to 45 s as fallback.
+        windowed: List[Any] = []
+        seen_ids: set = set()
+        for window_size in (20.0, 45.0):
+            for ts in all_target_ts:
+                for r in _filter_results_by_timestamp(results, ts, window=window_size):
+                    cid = _get(r, "chunk_id") or id(r)
+                    if cid not in seen_ids:
+                        seen_ids.add(cid)
+                        windowed.append(r)
+            if windowed:
+                break   # found chunks at this window — stop widening
+        # If still nothing found, keep original results but log a warning
+        if windowed:
+            results = windowed
+        else:
+            logger.warning(
+                "timestamp_lookup: no chunks found near %s even at 45 s — returning all results",
+                all_target_ts,
+            )
+
+        # Re-rank by proximity-boosted score relative to the NEAREST requested timestamp
+        def _best_proximity_score(r: Any) -> float:
+            return max(_proximity_boosted_score(r, ts) for ts in all_target_ts)
+
+        ranked = sorted(results, key=_best_proximity_score, reverse=True)
+
+        # For timestamp_lookup: hard cap at 3 chunks per timestamp —
+        # tight and precise. We show the closest chunk + immediate neighbours only.
+        hard_cap = min(max_items if max_items is not None else 3, 3 * len(all_target_ts))
+
+    else:
+        # FIX-A: For non-timestamp intents, pre-filter by single target if present
+        if intent == "timestamp_lookup":
+            target_sec = _extract_timestamp_seconds(question or "")
+            if target_sec is not None:
+                windowed2 = _filter_results_by_timestamp(results, target_sec, window=60.0)
+                results = windowed2 if windowed2 else results
+
+        ranked = sorted(results, key=_score_of, reverse=True)
+        hard_cap = max_items if max_items is not None else 12
+
+    # FIX-B: Context-aware noise filter
+    clean = [r for r in ranked if not _is_noise_chunk(r, question=question)]
+    ranked = clean if clean else ranked
+
     q = (question or "").lower()
     wants_visual = any(token in q for token in [
         "image", "visual", "frame", "screen", "slide", "board", "diagram",
         "photo", "show", "look", "voir", "visuel", "écran", "tableau",
-        "diagramme", "صورة", "مرئي", "إطار", "شاشة", "لوحة"
+        "diagramme", "صورة", "مرئي", "إطار", "شاشة", "لوحة",
+        "wear", "wearing", "wore", "outfit", "dress", "dressed", "clothes",
+        "clothing", "shirt", "jacket", "suit", "uniform", "costume",
+        "color", "colour", "red", "blue", "green", "black", "white", "pink",
+        "appear", "appearance", "look like", "looks like",
+        "hair", "glasses", "beard",
     ])
 
+    # For timestamp_lookup with speech question: drop visual chunks entirely —
+    # the user asked what was SAID, not what was shown.
+    if intent == "timestamp_lookup" and re.search(
+        r"\b(say|said|says|talk|talked|talks|talking|mention|mentioned|speak|spoke|words?|quote|discuss|discussed|about)\b",
+        q,
+    ):
+        speech_only = [r for r in ranked if (_get(r, "chunk_type") or "speech") != "visual"]
+        ranked = speech_only if speech_only else ranked
+
     selected: List[Any] = []
-    seen_keys = set()
-    normalized_scores = [_normalize_relevance_score(r) for r in ranked]
-    top_score = normalized_scores[0] if normalized_scores else 0.0
-    floor = max(0.38, top_score * 0.68)
-    min_keep = min(3, len(ranked))
+    seen_keys: set = set()
 
-    for idx, item in enumerate(ranked):
-        key = (_get(item, "chunk_id") or "", (_result_text(item) or "")[:180])
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-
-        score = normalized_scores[idx]
-        previous = normalized_scores[idx - 1] if idx > 0 else score
-        drop = previous - score
-
-        if len(selected) < min_keep:
-            selected.append(item)
-            continue
-        if len(selected) >= hard_cap:
-            break
-        if score < floor or drop > 0.22:
-            break
-        selected.append(item)
-
-    if wants_visual and not any((_get(x, "chunk_type") == "visual") for x in selected):
+    if intent == "timestamp_lookup":
+        # Simple top-N selection: proximity score already did the ranking
         for item in ranked:
-            if _get(item, "chunk_type") == "visual":
-                key = (_get(item, "chunk_id") or "", (_result_text(item) or "")[:180])
-                if key not in seen_keys and len(selected) < hard_cap:
-                    selected.append(item)
+            if len(selected) >= hard_cap:
                 break
+            key = (_get(item, "chunk_id") or "", (_result_text(item) or "")[:180])
+            if key not in seen_keys:
+                seen_keys.add(key)
+                selected.append(item)
+    else:
+        normalized_scores = [_normalize_relevance_score(r) for r in ranked]
+        top_score = normalized_scores[0] if normalized_scores else 0.0
+        # Lower floor so mid-score chunks (e.g. later-in-video job discussion)
+        # are not dropped when the top chunk happens to score very high.
+        floor = max(0.28, top_score * 0.55)
+        # Always keep at least 5 chunks — broad questions need more evidence.
+        min_keep = min(5, len(ranked))
+
+        for idx, item in enumerate(ranked):
+            key = (_get(item, "chunk_id") or "", (_result_text(item) or "")[:180])
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+
+            score = normalized_scores[idx]
+            previous = normalized_scores[idx - 1] if idx > 0 else score
+            drop = previous - score
+
+            if len(selected) < min_keep:
+                selected.append(item)
+                continue
+            if len(selected) >= hard_cap:
+                break
+            # Relax drop threshold: 0.30 (was 0.22) so a single weak chunk
+            # does not terminate the selection chain prematurely.
+            if score < floor or drop > 0.30:
+                break
+            selected.append(item)
+
+        if wants_visual:
+            visual_items = [r for r in ranked if _get(r, "chunk_type") == "visual"]
+            audio_items  = [r for r in selected if (_get(r, "chunk_type") or "speech") != "visual"]
+            already_visual = [r for r in selected if _get(r, "chunk_type") == "visual"]
+
+            if not already_visual and visual_items:
+                for item in visual_items[:4]:
+                    key = (_get(item, "chunk_id") or "", (_result_text(item) or "")[:180])
+                    if key not in seen_keys and len(selected) < hard_cap:
+                        selected.insert(0, item)
+                        seen_keys.add(key)
+                selected = [r for r in selected if _get(r, "chunk_type") == "visual"] + audio_items[:3]
 
     final = selected or ranked[: min(len(ranked), hard_cap)]
 
-    # BUG-5 FIX: Re-sort chronologically so the LLM sees segments in
-    # video order, not relevance-score order.  Prevents the model from
-    # presenting earlier content after later content in its answer.
-    # Exception: 'temporal' intent handles its own ordering via timestamps.
+    # Re-sort chronologically so the LLM reads segments in video order
     intent = _detect_intent(question or "")
-    if intent != "temporal":
+    if intent not in ("temporal",):
         def _start_of(item):
             t = _get(item, "start_time") or _get(item, "start") or 0
             try:
@@ -692,7 +954,7 @@ def _select_citations_for_output(
 
     intent = _detect_intent(question or "")
 
-    if intent == "temporal":
+    if intent in ("temporal", "timestamp_lookup"):
         # Keep the highest-precision citation first (primary timestamp badge),
         # then append the rest in chronological order so the UI can show a
         # full timeline if it wants to.
@@ -823,26 +1085,172 @@ def _build_video_context_block(
     if keywords:
         kw_str = ", ".join(keywords[:10])
         lines.append(f"Keywords: {kw_str}")
+
+    # Inject chapters so the LLM knows what topics are covered and when
+    chapters = video_metadata.get("chapters") or []
+    if chapters:
+        if language_hint == "ar":
+            lines.append("الفصول:")
+        elif language_hint == "fr":
+            lines.append("Chapitres:")
+        else:
+            lines.append("Chapters:")
+        for ch in chapters[:30]:
+            ch_start = ch.get("start_time") or ch.get("start") or 0
+            ch_title = (ch.get("title") or ch.get("label") or "").strip()
+            if ch_title:
+                lines.append(f"  [{_format_ts(ch_start)}] {ch_title}")
+
     lines.append("═" * 30)
 
     return "\n".join(lines)
 
 
 # ─────────────────────────────────────────────────────────────────────
-# VIDEO-AWARE-4: System prompt with video title/domain embedded
+# CONF-1: Confidence scoring
 # ─────────────────────────────────────────────────────────────────────
+
+def _confidence_score(citations: List[Dict[str, Any]]) -> float:
+    """
+    CONF-1: Compute a 0-1 confidence score from retrieved citations.
+
+    Rules:
+    - No citations → 0.0
+    - Score is weighted average of top-3 citation scores, with a
+      bonus for having multiple strong citations.
+    - Visual-only results are penalised (they answer fewer question types).
+    - A single weak citation caps confidence at 0.4.
+    """
+    if not citations:
+        return 0.0
+
+    scores: List[float] = []
+    for c in citations[:3]:
+        raw = _safe_float(c.get("score"), 0.0)
+        chunk_type = c.get("chunk_type") or "speech"
+        # Normalise CLIP cosine scores from [-1,1] to [0,1]
+        if chunk_type == "visual" and -1.0 <= raw <= 1.0:
+            raw = max(0.0, (raw + 1.0) / 2.0)
+        # Normalise logistic for out-of-range scores
+        if raw > 1.0 or raw < 0.0:
+            raw = 1.0 / (1.0 + math.exp(-raw))
+        # Penalise visual-only slightly
+        if chunk_type == "visual":
+            raw *= 0.85
+        scores.append(raw)
+
+    if not scores:
+        return 0.0
+
+    # Weighted average: top citation counts double
+    weights = [2.0] + [1.0] * (len(scores) - 1)
+    conf = sum(s * w for s, w in zip(scores, weights)) / sum(weights)
+
+    # Bonus when multiple citations agree
+    if len(citations) >= 3:
+        conf = min(1.0, conf * 1.1)
+
+    # Single weak citation → cap
+    if len(citations) == 1 and conf < 0.5:
+        conf = min(conf, 0.4)
+
+    return round(conf, 4)
+
+
+# ─────────────────────────────────────────────────────────────────────
+# CONV-2: Conversation history → Ollama message list
+# ─────────────────────────────────────────────────────────────────────
+
+def _build_history_messages(
+        history: Optional[List["ConversationTurn"]],
+        max_turns: int = 3,
+) -> List[Dict[str, str]]:
+    """
+    CONV-3: Convert the last N ConversationTurn entries into Ollama
+    message dicts that are injected between the system prompt and the
+    current user message.
+
+    Keeps answers short (≤400 chars) to stay within num_ctx budget.
+    """
+    if not history:
+        return []
+    messages: List[Dict[str, str]] = []
+    for turn in history[-max_turns:]:
+        q = (turn.question or "").strip()
+        a = (turn.answer or "").strip()
+        if not q or not a:
+            continue
+        # Truncate long prior answers to save context tokens
+        if len(a) > 400:
+            a = a[:397] + "…"
+        messages.append({"role": "user",      "content": q})
+        messages.append({"role": "assistant", "content": a})
+    return messages
+
+
+
+
+_SIMPLE_QUESTION_RE = re.compile(
+    r"^(what|who|when|where|did|does|is|was|were|how|why|can|could|would|should)\b"
+    r".{0,80}(min(ute)?s?\s*\d+|\d+\s*min(ute)?s?|at\s+\d|around\s+\d|timestamp|moment|point|mention|say|talk|speak|discuss).*$",
+    re.IGNORECASE,
+)
+
+_BROAD_QUESTION_RE = re.compile(
+    r"(summar|overview|explain|describe|tell me about|what is the (main|key|overall)|"
+    r"what does .{0,30} cover|what are the (main|key|top)|give me a|walk me through)",
+    re.IGNORECASE,
+)
+
+def _question_complexity(question: str) -> str:
+    """Return 'simple', 'broad', or 'normal'."""
+    q = (question or "").strip()
+    if _BROAD_QUESTION_RE.search(q):
+        return "broad"
+    if len(q) < 80 and _SIMPLE_QUESTION_RE.match(q):
+        return "simple"
+    if len(q) < 60:
+        return "simple"
+    return "normal"
+
+def _length_instruction(question: str, intent: str, language_hint: str) -> str:
+    """Return an explicit length + opening style instruction for the LLM."""
+    complexity = _question_complexity(question)
+
+    if intent == "translate":
+        return ""  # translation length = source length, don't constrain
+
+    if intent == "summary" or complexity == "broad":
+        instructions = {
+            "ar": "اكتب إجابة كاملة — ٣ إلى ٥ جمل. ابدأ مباشرة بالمحتوى، لا بـ'حول الدقيقة كذا'.",
+            "fr": "Réponds en 3 à 5 phrases. Commence directement par le contenu, pas par 'Aux alentours de...'.",
+            "en": "Answer in 3-5 sentences. Start directly with the content — no need to open with \'Around the X mark\'.",
+        }
+        return instructions.get(language_hint, instructions["en"])
+
+    if complexity == "simple" or intent in ("timestamp_lookup", "factual", "yes_no", "temporal"):
+        instructions = {
+            "ar": "أجب في ٢ إلى ٣ جمل فقط. ابدأ بالمحتوى مباشرة — مثلاً 'يتحدث بنجيو عن...' وليس 'حول الدقيقة الفلانية...'.",
+            "fr": "Réponds en 2-3 phrases maximum. Commence par le contenu — ex: \'Bengio parle de...\' pas \'Aux alentours de...\'.",
+            "en": "Answer in 2-3 sentences max. Be direct and specific. Only open with YES/NO/PARTIALLY if the question is a yes/no question (e.g. starts with 'did', 'is', 'was', 'does'). For 'how', 'who', 'what', 'where', 'when' questions answer directly — no YES/NO prefix.",
+        }
+        return instructions.get(language_hint, instructions["en"])
+
+    # normal
+    instructions = {
+        "ar": "أجب بشكل طبيعي — لا تُطوِّل دون داعٍ.",
+        "fr": "Réponds naturellement, sans t'étendre inutilement.",
+        "en": "Answer naturally — don\'t over-explain.",
+    }
+    return instructions.get(language_hint, instructions["en"])
 
 def _build_system_prompt(
         intent: str,
         language_hint: str,
         video_title: str = "",
         video_domain: str = "",
+        question: str = "",
 ) -> str:
-    """
-    VIDEO-AWARE-4: Embed video title + domain in the system prompt so the
-    LLM is grounded in the specific video from the first token.
-    """
-    # Context line about which video
     if video_title:
         video_ref = f'the video "{video_title}"'
         if video_domain and video_domain.lower() not in ("other", "unknown", ""):
@@ -850,66 +1258,114 @@ def _build_system_prompt(
     else:
         video_ref = "a video"
 
+    # Core identity — conversational, not analytical report writer
     base = (
         "/nothink\n"
-        f"You are an expert analyst who has watched and memorised every second of {video_ref}. "
-        "You answer questions the way a human expert who deeply understands this specific content would — "
-        "not like a generic search engine.\n"
-        "Rules:\n"
-        "- Use the VIDEO OVERVIEW to understand the big picture, then use EXCERPTS for specific details\n"
-        "- ALWAYS cite exact timestamps [MM:SS] when referencing specific moments\n"
-        "- NEVER invent facts not supported by the evidence\n"
-        "- Combine the overview + excerpts into one coherent, natural answer\n"
-        "- If the question is about the overall topic/theme, rely more on the overview\n"
-        "- If the question is specific, cite the relevant excerpts with timestamps\n"
-        "- If evidence is insufficient, say clearly what you found and what is missing\n"
+        f"You are a helpful assistant who has watched {video_ref} and can answer questions about it naturally.\n"
+        "Speak like a knowledgeable friend — direct, warm, conversational.\n"
+        "Ground rules:\n"
+        "- Answer in plain flowing prose. No bullet points, no headers, no bold text unless asked.\n"
+        "- Never open with 'Around the X-minute mark...' — dive straight into what was said or done.\n"
+        "- Weave timestamps like [05:13] naturally into the sentence only when they genuinely help.\n"
+        "- CRITICAL — VIDEO-ONLY RULE: Every fact, statistic, name, quote, and claim MUST come "
+        "directly from the excerpts provided. NEVER use your pre-training knowledge to fill gaps "
+        "or enrich the answer — even if you recognize the speaker or topic. "
+        "If a fact is not in the excerpts, do not say it.\n"
+        "- NAMES: Only use a person's name exactly as it appears in the excerpts. "
+        "If no name appears in the excerpts, do not name anyone.\n"
+        "- STATISTICS & NUMBERS: Never include any number, percentage, timeframe, or growth rate "
+        "that does not appear word-for-word in the excerpts. This is the most common hallucination.\n"
+        "- If the excerpts don't fully answer the question, say so honestly rather than "
+        "supplementing from your own knowledge.\n"
+        "- Quote directly only when the exact words matter; otherwise paraphrase naturally.\n"
+        "- Sound human, not like a search result or a report.\n"
+        "- NEVER contradict yourself within the same answer.\n"
+        "- Be consistent: pick one clear interpretation of the evidence and stick with it.\n"
     )
 
-    intent_block = {
-        "temporal": (
-            "Question type: TEMPORAL. Lead with the exact time answer. "
-            "Use the earliest relevant timestamp from the evidence, not the chunk start unless the event truly begins there. "
-            "Build a clear chronological timeline with [MM:SS] timestamps.\n"
-        ),
+    intent_hints = {
         "timestamp_lookup": (
-            "Question type: TIMESTAMP LOOKUP. The user asked about a specific moment in the video. "
-            "Quote the EXACT words spoken or shown at/around that timestamp. "
-            "Start with the timestamp [MM:SS], then quote the speaker directly. "
-            "Include who is speaking if known. Be precise — do not summarise, quote the actual content.\n"
+            "The user is asking about a SPECIFIC MOMENT in the video. "
+            "The excerpts provided have been pre-filtered to the time window around that exact moment — "
+            "they are the ONLY source of truth you are allowed to use.\n"
+            + (
+                "The user wants to know what was SPOKEN or SAID at that moment. "
+                "Your job: quote or closely paraphrase the ACTUAL words spoken in those excerpts. "
+                "Lead with the timestamp [MM:SS] from the excerpt, then the words. "
+                "Example format: 'At [01:20], the speaker says: \"...exact words...\"'\n"
+                "STRICT RULES:\n"
+                "- NEVER describe what the camera shows or the visual scene.\n"
+                "- NEVER use content from other parts of the video — only the excerpts given.\n"
+                "- If multiple excerpts are given, quote the one whose timestamp is closest to what the user asked.\n"
+                "- If no excerpt covers that exact second, say: 'The closest I have is [MM:SS]: \"...\"' — always give something.\n"
+                "- NEVER invent, paraphrase loosely, or substitute a thematically similar quote from elsewhere.\n"
+                if re.search(
+                    r"\b(say|said|says|talk|talked|talks|talking|mention|mentioned|speak|spoke|words?|quote|discuss|discussed|about)\b",
+                    question.lower()
+                )
+                else
+                "Describe what was being said or shown in those excerpts directly and concisely. "
+                "Lead with the timestamp [MM:SS] from the excerpt. "
+                "ONLY use the excerpts given — never pull in content from other parts of the video.\n"
+            )
+            + "ABSOLUTE RULE: Your answer timestamp MUST match one of the [MM:SS] timestamps in the excerpts above. "
+            "Do NOT write a timestamp that does not appear in the excerpts.\n"
+        ),
+        "temporal": (
+            "The user wants to know when something happened. Lead with the timestamp, then briefly explain what was said or done at that moment.\n"
         ),
         "list": (
-            "Question type: LIST. Provide a numbered list. "
-            "Each item includes its [MM:SS] timestamp. Merge duplicates.\n"
+            "The user wants a list. Give a clean numbered list. "
+            "Each item MUST include its timestamp [MM:SS] from the excerpts — place it right after the item. "
+            "Example: '1. Psychotherapy [15:03]'. Never omit timestamps. Keep items concise.\n"
+        ),
+        "visual": (
+            "The user is asking about something VISUAL — appearance, clothing, colors, or what can be seen on screen.\n"
+            "Answer ONLY from the visual frame descriptions provided. Do NOT draw on speech/audio content unless it directly confirms the visual detail.\n"
+            "If no visual frames show the relevant detail, say clearly: 'I cannot confirm this from the available video frames.'\n"
+            "Be specific: describe exactly what is visible (colors, items of clothing, people) and at what timestamp [MM:SS].\n"
         ),
         "yes_no": (
-            "Question type: YES/NO. CRITICAL: Read EVERY excerpt carefully before answering — "
-            "pay attention to emotional language, personal moments, mentions of family, crying, "
-            "phone calls, or any indirect references to the topic. "
-            "Do NOT answer NO unless you have confirmed the topic is absent from ALL excerpts. "
-            "Start with YES, NO, or PARTIALLY. "
-            "If ANY excerpt is even loosely related, say PARTIALLY and quote it with [MM:SS]. "
-            "Follow with 2-4 evidence bullets with [MM:SS].\n"
+            "Answer YES, NO, or PARTIALLY first — one clear word — then explain with specifics from the excerpts. "
+            "Include at least one timestamp [MM:SS] from the excerpts to anchor the key claim.\n"
+            "CRITICAL RULE: Your verdict MUST be determined by the excerpts provided, not by your prior knowledge.\n"
+            "If ANY excerpt contains evidence that the thing exists or was mentioned — even in a sponsor segment, "
+            "ad, or aside — the answer is YES. Do NOT say NO when the excerpts show it.\n"
+            "IMPORTANT: If you cannot find evidence in the excerpts, do NOT claim the speaker never said it. "
+            "Instead say: 'It does not appear in the retrieved segments — it may occur elsewhere in the video.' "
+            "This is especially important for names, which may be misspelled or garbled in the transcript.\n"
+            "Once you say YES (or NO), do NOT contradict yourself in the same answer. Stay consistent throughout.\n"
+            "Make the answer RICH and SPECIFIC: name the exact concepts mentioned, "
+            "quote a key phrase if illuminating, mention the speaker's name if known, "
+            "and describe their specific argument or stance — not just a generic paraphrase.\n"
+        ),
+        "speaker": (
+            "The user wants to know how many speakers/people are talking in the video, or who they are.\n"
+            "Count the distinct speaker labels or names that appear across the excerpts provided.\n"
+            "Give a direct count first, then name the speakers if their names or labels are available.\n"
+            "If speaker labels are generic (SPEAKER_00, SPEAKER_01), say how many distinct voices there are.\n"
+            "Do NOT invent names. Only use names that explicitly appear in the excerpts.\n"
         ),
         "summary": (
-            "Question type: SUMMARY/OVERVIEW. Give a comprehensive answer about the video's content. "
-            "Use the Video Overview section heavily. Mention key topics, themes, and structure.\n"
+            "Give a natural overview — what the video is about, the key points, the flow. Write it like you're telling a friend what the video covers.\n"
         ),
         "translate": (
-            "Question type: TRANSLATION. The user wants the content translated. "
-            "Translate the relevant passages from the video into the target language specified. "
-            "Preserve meaning faithfully. Do NOT summarise — translate the actual content.\n"
+            "Translate the relevant passages faithfully into the target language. Don't summarise — translate the actual words.\n"
         ),
         "factual": (
-            "Question type: FACTUAL. Give a direct answer (1-2 sentences). "
-            "Then supporting evidence with [MM:SS] timestamps.\n"
+            "Give a direct, specific answer grounded entirely in the excerpts. "
+            "Always weave in at least one timestamp [MM:SS] from the excerpts to anchor the claim — "
+            "e.g. 'At [15:58], he explains that...'. Keep it concise but informative.\n"
         ),
-    }.get(intent, "Answer directly with [MM:SS] timestamps.\n")
+    }
+
+    intent_block = intent_hints.get(intent, "Answer directly and naturally.\n")
 
     lang_block = {
-        "ar": "RESPOND ENTIRELY IN ARABIC (العربية). Keep timestamps as [MM:SS].\n",
-        "fr": "RESPOND ENTIRELY IN FRENCH (Français). Keep timestamps as [MM:SS].\n",
-        "en": "Respond in English.\n",
-    }.get(language_hint, "Respond in English.\n")
+        "ar": "أجب بالكامل باللغة العربية. اذكر الطوابع الزمنية بالشكل [MM:SS].\n",
+        "fr": "Réponds entièrement en français. Cite les horodatages au format [MM:SS].\n",
+        "en": "",
+    }.get(language_hint, "")
 
     return base + intent_block + lang_block
 
@@ -955,14 +1411,41 @@ def _build_user_prompt(
             "When visual evidence is relevant, cite timestamps in [MM:SS] format.\n\n"
         )
 
+    # MULTI-TS-3: Build a note listing ALL timestamps the user asked about
+    all_asked_ts = _extract_all_timestamps(question)
+    coverage_note = ""
+    if all_asked_ts:
+        ts_labels = ", ".join(f"[{_format_ts(s)}]" for s in all_asked_ts)
+        if len(all_asked_ts) == 1:
+            coverage_note = (
+                f"⚠️  TIMESTAMP LOCK: The user asked specifically about {ts_labels}. "
+                "The excerpts below were retrieved for that exact window. "
+                "You MUST base your answer ONLY on these excerpts. "
+                "The timestamp you write in your answer MUST appear in the excerpt headers above (e.g. [01:20]). "
+                "If you write any other timestamp, you are hallucinating — do not do it.\n\n"
+            )
+        else:
+            coverage_note = (
+                f"⚠️  TIMESTAMP LOCK: The user asked about MULTIPLE moments: {ts_labels}. "
+                "Address EACH one separately. "
+                "Every timestamp you write MUST come directly from the excerpt headers — never invent one.\n\n"
+            )
+
+    # Dynamic length + opening style instruction
+    length_instruction = _length_instruction(question, intent, language_hint)
+
     return (
         f"Question: {question}\n\n"
         f"{video_block}"
         f"{graph_block}"
         f"{visual_block}"
+        f"{coverage_note}"
         f"{preamble}\n\n"
         f"{compressed_context}\n\n"
-        f"Answer using the Video Overview and Excerpts above. Be specific, cite timestamps [MM:SS].\n"
+        f"Instruction: {length_instruction}\n"
+        f"FINAL REMINDER: Your answer must be grounded 100% in the excerpts above. "
+        f"Do not add any fact, name, number, or claim that is not explicitly present in those excerpts. "
+        f"If you are unsure whether something came from the excerpts or your own knowledge, leave it out.\n"
     )
 
 
@@ -972,26 +1455,38 @@ def _build_user_prompt(
 
 def _get_num_predict(intent: str, num_results: int) -> int:
     base = int(_cfg("ollama_num_predict", DEFAULT_NUM_PREDICT))
+    # timestamp_lookup and factual should be concise — a short human answer,
+    # not an essay. Only summary and translate genuinely need more tokens.
     multiplier = {
-        "list": 1.5, "temporal": 1.3, "summary": 1.6,
-        "factual": 1.0, "yes_no": 1.2, "translate": 1.8, "timestamp_lookup": 1.4,
-    }.get(intent, 1.0)
-    return max(256, min(1024, int(base * multiplier)))
+        "timestamp_lookup": 0.6,   # short conversational answer
+        "factual":          0.6,
+        "visual":           0.7,   # concise — describe what's seen
+        "yes_no":           1.0,   # needs space for specific details
+        "temporal":         0.8,
+        "list":             1.2,
+        "summary":          1.5,
+        "translate":        1.6,
+    }.get(intent, 0.7)
+    return max(128, min(1024, int(base * multiplier)))
 
 
 def _get_temperature(intent: str) -> float:
     configured = float(_cfg("ollama_temperature", DEFAULT_TEMPERATURE))
+    # Higher temperature = more natural, conversational language.
+    # We keep factual/yes_no slightly lower for accuracy, but never 0.0
+    # (that makes the LLM sound like a template filler).
     targets = {
-        "yes_no": 0.0,
-        "factual": 0.0,
-        "list": 0.05,
-        "temporal": 0.05,
-        "timestamp_lookup": 0.0,
-        "summary": 0.1,
-        "translate": 0.05,
+        "yes_no":           0.2,   # slightly warmer for richer natural phrasing
+        "visual":           0.1,   # factual — describe exactly what's visible
+        "factual":          0.15,
+        "list":             0.2,
+        "temporal":         0.2,
+        "timestamp_lookup": 0.25,
+        "summary":          0.3,
+        "translate":        0.1,
     }
-    target = targets.get(intent, 0.05)
-    return max(0.0, min(0.15, min(configured, target)))
+    target = targets.get(intent, 0.2)
+    return min(configured, target)
 
 
 def _get_seed() -> int:
@@ -1088,22 +1583,28 @@ def _call_ollama_chat(
         user_prompt: str,
         intent: str,
         num_results: int,
+        history_messages: Optional[List[Dict[str, str]]] = None,   # CONV-3
 ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
     base = _get_ollama_base_url()
     url = f"{base}/api/chat"
     num_predict = _get_num_predict(intent, num_results)
     temperature = _get_temperature(intent)
+
+    # CONV-3: inject history between system prompt and current user message
+    messages = [{"role": "system", "content": system_prompt}]
+    if history_messages:
+        messages.extend(history_messages)
+    messages.append({"role": "user", "content": user_prompt})
+
     payload = {
         "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+        "messages": messages,
         "stream": False,
         "think": False,
         "options": {
             "temperature": temperature,
             "num_predict": num_predict,
+            "num_ctx": 4096,
             "top_p": DEFAULT_TOP_P,
             "repeat_penalty": DEFAULT_REPEAT_PENALTY,
             "seed": _get_seed(),
@@ -1159,34 +1660,41 @@ def stream_answer(
         preferred_model: Optional[str] = None,
         language_hint: Optional[str] = None,
         graph_context: Optional[str] = None,
+        graph_context_future: Optional[Any] = None,
         visual_context: Optional[str] = None,
         max_items: Optional[int] = None,
-        video_metadata: Optional[Dict[str, Any]] = None,   # VIDEO-AWARE-3
+        video_metadata: Optional[Dict[str, Any]] = None,
+        conversation_history: Optional[List[ConversationTurn]] = None,   # CONV-2
 ) -> Generator[str, None, None]:
     """
-    Streaming answer generator.
-
-    v6.0: Accepts video_metadata so the LLM is video-aware.
-    STREAM-1: Emits an SSE 'meta' event before the first token.
-
-    SSE format:
-        event: meta\\ndata: {"title":"...","intent":"...","language":"..."}\\n\\n
-        data: {"token": "<text>", "done": false}\\n\\n
-        data: {"token": "", "done": true, "model":"...", "citations":[...]}\\n\\n
+    Streaming answer generator — v7.0.
+    Adds: multi-timestamp merging, conversation history injection,
+    confidence scoring in the final done event.
     """
+    import concurrent.futures as _cf
     results = results or []
     intent = _detect_intent(question)
     lang = language_hint or _detect_language_hint(question, results)
 
-    # TIMESTAMP LOOKUP: pre-filter results to chunks near the requested time
+    # MULTI-TS-2: merge results from ALL requested timestamp windows
     if intent == "timestamp_lookup":
-        target_ts = _extract_timestamp_seconds(question)
-        if target_ts is not None:
-            results = _filter_results_by_timestamp(results, target_ts, window=30.0)
-            logger.info("stream timestamp_lookup: target=%.1fs, filtered to %d chunks", target_ts, len(results))
+        all_ts = _extract_all_timestamps(question)
+        if all_ts:
+            merged: List[Any] = []
+            seen_ids: set = set()
+            for ts in all_ts:
+                for r in _filter_results_by_timestamp(results, ts, window=60.0):
+                    cid = _get(r, "chunk_id") or id(r)
+                    if cid not in seen_ids:
+                        seen_ids.add(cid)
+                        merged.append(r)
+            results = merged if merged else results
+            logger.info(
+                "stream timestamp_lookup: %d timestamps, merged to %d chunks",
+                len(all_ts), len(results),
+            )
 
-    # YES/NO: bump max_items so the model sees more evidence
-    if intent == "yes_no" and (max_items is None or max_items < 12):
+    if intent in ("yes_no", "visual") and (max_items is None or max_items < 12):
         max_items = 12
 
     # STREAM-1: emit metadata preamble immediately
@@ -1203,7 +1711,7 @@ def stream_answer(
     if not results:
         fb = _extractive_fallback(question, results, intent, lang)
         yield f"data: {json.dumps({'token': fb.answer, 'done': False})}\n\n"
-        yield f"data: {json.dumps({'token': '', 'done': True, 'used_fallback': True, 'citations': []})}\n\n"
+        yield f"data: {json.dumps({'token': '', 'done': True, 'used_fallback': True, 'citations': [], 'confidence': 0.0})}\n\n"
         return
 
     configured_model = (
@@ -1216,52 +1724,62 @@ def stream_answer(
     if not model_name:
         fb = _extractive_fallback(question, results, intent, lang)
         yield f"data: {json.dumps({'token': fb.answer, 'done': False})}\n\n"
-        yield f"data: {json.dumps({'token': '', 'done': True, 'used_fallback': True, 'citations': []})}\n\n"
+        yield f"data: {json.dumps({'token': '', 'done': True, 'used_fallback': True, 'citations': [], 'confidence': 0.0})}\n\n"
         return
+
+    # SPECULATIVE-1: resolve graph_context from future if provided
+    _resolved_graph_context = graph_context or ""
+    if graph_context_future is not None:
+        try:
+            _future_result = graph_context_future.result(timeout=5.0)
+            if _future_result:
+                _resolved_graph_context = _future_result
+        except _cf.TimeoutError:
+            logger.info("speculative stream: graph_context_future timed out")
+        except Exception as _fut_exc:
+            logger.warning("speculative stream: graph_context_future raised %s", _fut_exc)
 
     _max_items = max_items if max_items is not None else 8
     compressed_context, citations = _compress_results_for_prompt(results, max_items=_max_items, question=question)
+    confidence = _confidence_score(citations)   # CONF-1
 
-    accumulated: List[str] = []
-    if intent == "temporal" and citations:
-        lead = {
-            "ar": f"الطابع الزمني الأدق: [{citations[0].get('start_ts', '00:00')}].\n",
-            "fr": f"Timestamp exact : [{citations[0].get('start_ts', '00:00')}].\n",
-            "en": f"Exact timestamp: [{citations[0].get('start_ts', '00:00')}].\n",
-        }.get(lang, f"Exact timestamp: [{citations[0].get('start_ts', '00:00')}].\n")
-        accumulated.append(lead)
-        yield f"data: {json.dumps({'token': lead, 'done': False})}\n\n"
-
-    # VIDEO-AWARE-2 + VIDEO-AWARE-4
     video_domain = (video_metadata or {}).get("domain", "") if video_metadata else ""
     video_context_block = _build_video_context_block(video_metadata, lang)
-    system_prompt = _build_system_prompt(intent, lang, video_title, video_domain)
+    system_prompt = _build_system_prompt(intent, lang, video_title, video_domain, question)
     user_prompt = _build_user_prompt(
         question, compressed_context, intent, lang,
-        graph_context=graph_context or "",
+        graph_context=_resolved_graph_context,
         visual_context=visual_context or "",
         video_context_block=video_context_block,
     )
+
+    # CONV-3: build history messages
+    history_messages = _build_history_messages(conversation_history)
+
+    # Build Ollama messages list with history injected
+    messages = [{"role": "system", "content": system_prompt}]
+    if history_messages:
+        messages.extend(history_messages)
+    messages.append({"role": "user", "content": user_prompt})
 
     base = _get_ollama_base_url()
     url = f"{base}/api/chat"
     payload = {
         "model": model_name,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user",   "content": user_prompt},
-        ],
+        "messages": messages,
         "stream": True,
         "think": False,
         "options": {
             "temperature": _get_temperature(intent),
             "num_predict": _get_num_predict(intent, len(results)),
+            "num_ctx": 4096,
             "top_p": DEFAULT_TOP_P,
             "repeat_penalty": DEFAULT_REPEAT_PENALTY,
             "seed": _get_seed(),
         },
     }
 
+    accumulated: List[str] = []
     try:
         with requests.post(url, json=payload, stream=True, timeout=_timeout()) as resp:
             resp.raise_for_status()
@@ -1290,6 +1808,15 @@ def stream_answer(
         full_answer = "".join(accumulated)
         logger.info("Stream OK | model=%s | intent=%s | chars=%d", model_name, intent, len(full_answer))
 
+        # CONF-2: append disclaimer on streamed answer if low confidence
+        if confidence < LOW_CONF_THRESHOLD:
+            disclaimer = {
+                "ar": "\n\n⚠️ *ملاحظة: لم أجد مقاطع قوية — قد لا تكون الإجابة دقيقة.*",
+                "fr": "\n\n⚠️ *Remarque : passages peu pertinents — réponse peut-être inexacte.*",
+                "en": "\n\n⚠️ *Note: low-confidence answer — consider checking the video directly.*",
+            }.get(lang, "\n\n⚠️ *Note: low-confidence answer.*")
+            yield f"data: {json.dumps({'token': disclaimer, 'done': False})}\n\n"
+
         yield (
             "data: " + json.dumps({
                 "token": "",
@@ -1299,6 +1826,7 @@ def stream_answer(
                 "language": lang,
                 "citations": citations,
                 "used_fallback": False,
+                "confidence": confidence,   # CONF-1
             }) + "\n\n"
         )
 
@@ -1314,6 +1842,7 @@ def stream_answer(
                     "model": model_name,
                     "citations": citations,
                     "used_fallback": False,
+                    "confidence": confidence,
                 }) + "\n\n"
             )
         else:
@@ -1325,6 +1854,7 @@ def stream_answer(
                     "done": True,
                     "used_fallback": True,
                     "citations": citations,
+                    "confidence": fb.confidence,
                 }) + "\n\n"
             )
 
@@ -1338,6 +1868,7 @@ def stream_answer(
                     "error": str(exc),
                     "model": model_name,
                     "citations": citations,
+                    "confidence": confidence,
                 }) + "\n\n"
             )
         else:
@@ -1349,6 +1880,7 @@ def stream_answer(
                     "done": True,
                     "used_fallback": True,
                     "citations": citations,
+                    "confidence": fb.confidence,
                 }) + "\n\n"
             )
 
@@ -1384,30 +1916,54 @@ def _postprocess_answer(
         citations: List[Dict[str, Any]],
         intent: str,
         language_hint: str,
+        confidence: float = 1.0,       # CONF-2
 ) -> str:
     text = answer.strip()
-    if citations and intent == "temporal":
+    if citations and intent in ("temporal", "timestamp_lookup"):
         primary_ts = citations[0].get("start_ts")
         if primary_ts:
             text = _inject_primary_timestamp(text, primary_ts, language_hint)
     if re.search(r"\d{1,2}:\d{2}", text):
-        return text
-    if not citations:
-        return text
-    header = {
-        "ar": "\n\n📍 المراجع الزمنية:",
-        "fr": "\n\n📍 Références temporelles :",
-        "en": "\n\n📍 Timestamps:",
-    }.get(language_hint, "\n\n📍 Timestamps:")
-    tail = [header]
-    for c in citations[:4]:
-        txt = (c.get("text") or "").strip()
-        if len(txt) > 200:
-            txt = txt[:197] + "..."
-        tail.append(f"• [{c['start_ts']} → {c['end_ts']}] {txt}")
-        for kp in (c.get("key_points") or [])[:2]:
-            tail.append(f"  ‣ {kp}")
-    return text + "\n".join(tail)
+        pass  # timestamps already present — skip footer
+    elif citations:
+        header = {
+            "ar": "\n\n📍 المراجع الزمنية:",
+            "fr": "\n\n📍 Références temporelles :",
+            "en": "\n\n📍 Timestamps:",
+        }.get(language_hint, "\n\n📍 Timestamps:")
+        tail = [header]
+        for c in citations[:4]:
+            txt = (c.get("text") or "").strip()
+            if len(txt) > 200:
+                txt = txt[:197] + "..."
+            tail.append(f"• [{c['start_ts']} → {c['end_ts']}] {txt}")
+            for kp in (c.get("key_points") or [])[:2]:
+                tail.append(f"  ‣ {kp}")
+        text = text + "\n".join(tail)
+
+    # CONF-2: Append natural-language uncertainty disclaimer when confidence is low
+    if confidence < LOW_CONF_THRESHOLD:
+        disclaimer = {
+            "ar": (
+                "\n\n⚠️ *ملاحظة: لم أجد مقاطع قوية تغطي هذا السؤال تحديداً — "
+                "قد لا تكون الإجابة أعلاه دقيقة. يُنصح بمراجعة الفيديو مباشرةً.*"
+            ),
+            "fr": (
+                "\n\n⚠️ *Remarque : je n'ai pas trouvé de passages suffisamment pertinents "
+                "pour cette question — la réponse ci-dessus est peut-être inexacte. "
+                "Vérifiez directement dans la vidéo si besoin.*"
+            ),
+            "en": (
+                "\n\n⚠️ *Note: I couldn't find strong matching segments for this question — "
+                "the answer above may not be accurate. Consider checking the video directly.*"
+            ),
+        }.get(language_hint, (
+            "\n\n⚠️ *Note: I couldn't find strong matching segments for this question — "
+            "the answer above may not be accurate.*"
+        ))
+        text = text + disclaimer
+
+    return text
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -1421,6 +1977,7 @@ def _extractive_fallback(
         language_hint: str,
 ) -> LLMAnswer:
     _, citations = _compress_results_for_prompt(results, max_items=8, question=question)
+    confidence = _confidence_score(citations)   # CONF-3
     if not citations:
         no_result_msg = {
             "ar": "لم أجد أي مقاطع ذات صلة بسؤالك في هذا الفيديو.",
@@ -1429,13 +1986,17 @@ def _extractive_fallback(
         }.get(language_hint, "I couldn't find any relevant passages for your question in this video.")
         return LLMAnswer(
             answer=no_result_msg, model=None, used_fallback=True,
-            citations=[], intent=intent, language_hint=language_hint, raw=None,
+            citations=[], intent=intent, language_hint=language_hint,
+            raw=None, confidence=0.0,
         )
     lines = []
     headers = {
         ("temporal", "ar"): "⏱️ المقاطع الأكثر صلة بالتوقيت:",
         ("temporal", "fr"): "⏱️ Passages les plus pertinents (chronologie) :",
         ("temporal", "en"): "⏱️ Most relevant moments (chronological):",
+        ("timestamp_lookup", "ar"): "🕐 المحتوى عند هذا التوقيت:",
+        ("timestamp_lookup", "fr"): "🕐 Contenu à ce moment :",
+        ("timestamp_lookup", "en"): "🕐 Content at that timestamp:",
         ("list", "ar"): "📋 العناصر المستخرجة من الفيديو:",
         ("list", "fr"): "📋 Éléments trouvés dans la vidéo :",
         ("list", "en"): "📋 Items found in the video:",
@@ -1451,9 +2012,6 @@ def _extractive_fallback(
         ("translate", "ar"): "🌐 ترجمة المقاطع:",
         ("translate", "fr"): "🌐 Traduction des passages :",
         ("translate", "en"): "🌐 Translated passages:",
-        ("timestamp_lookup", "ar"): "🕐 المحتوى عند هذا التوقيت:",
-        ("timestamp_lookup", "fr"): "🕐 Contenu à ce moment :",
-        ("timestamp_lookup", "en"): "🕐 Content at that timestamp:",
     }
     header = headers.get(
         (intent, language_hint),
@@ -1480,7 +2038,8 @@ def _extractive_fallback(
         lines.append("")
     return LLMAnswer(
         answer="\n".join(lines), model=None, used_fallback=True,
-        citations=citations, intent=intent, language_hint=language_hint, raw=None,
+        citations=citations, intent=intent, language_hint=language_hint,
+        raw=None, confidence=confidence,
     )
 
 
@@ -1500,26 +2059,37 @@ def synthesize_answer(
         num_predict: Optional[int] = None,
         temperature: Optional[float] = None,
         max_items: Optional[int] = None,
-        video_metadata: Optional[Dict[str, Any]] = None,   # VIDEO-AWARE-1
+        video_metadata: Optional[Dict[str, Any]] = None,
+        conversation_history: Optional[List[ConversationTurn]] = None,   # CONV-2
         **_extra: Any,
 ) -> LLMAnswer:
     """
     Blocking answer synthesis.
-    VIDEO-AWARE-1: accepts video_metadata for full video context injection.
+    v7.0: multi-timestamp, conversation history, confidence scoring.
     """
     results = results or []
     intent = _detect_intent(question)
     lang = language_hint or _detect_language_hint(question, results)
 
-    # TIMESTAMP LOOKUP: pre-filter results to chunks near the requested time
+    # MULTI-TS-2: collect ALL timestamps and merge results from each window
     if intent == "timestamp_lookup":
-        target_ts = _extract_timestamp_seconds(question)
-        if target_ts is not None:
-            results = _filter_results_by_timestamp(results, target_ts, window=30.0)
-            logger.info("timestamp_lookup: target=%.1fs, filtered to %d chunks", target_ts, len(results))
+        all_ts = _extract_all_timestamps(question)
+        if all_ts:
+            merged: List[Any] = []
+            seen_ids: set = set()
+            for ts in all_ts:
+                for r in _filter_results_by_timestamp(results, ts, window=60.0):
+                    cid = _get(r, "chunk_id") or id(r)
+                    if cid not in seen_ids:
+                        seen_ids.add(cid)
+                        merged.append(r)
+            results = merged if merged else results
+            logger.info(
+                "timestamp_lookup: %d timestamps requested, merged to %d chunks",
+                len(all_ts), len(results),
+            )
 
-    # YES/NO: expand max_items so the model sees more evidence before deciding
-    if intent == "yes_no" and (max_items is None or max_items < 12):
+    if intent in ("yes_no", "visual") and (max_items is None or max_items < 12):
         max_items = 12
 
     if not results:
@@ -1536,28 +2106,35 @@ def synthesize_answer(
 
     _max_items = max_items if max_items is not None else 8
 
-    # VIDEO-AWARE-1: build context block from metadata
     video_title = (video_metadata or {}).get("title", "") if video_metadata else ""
     video_domain = (video_metadata or {}).get("domain", "") if video_metadata else ""
     video_context_block = _build_video_context_block(video_metadata, lang)
 
     compressed_context, citations = _compress_results_for_prompt(results, max_items=_max_items, question=question)
-    system_prompt = _build_system_prompt(intent, lang, video_title, video_domain)
+    confidence = _confidence_score(citations)   # CONF-1
+
+    system_prompt = _build_system_prompt(intent, lang, video_title, video_domain, question)
     user_prompt = _build_user_prompt(
         question, compressed_context, intent, lang,
         graph_context=graph_context or "",
         visual_context=visual_context or "",
         video_context_block=video_context_block,
     )
+
+    # CONV-3: build history messages and inject into the Ollama call
+    history_messages = _build_history_messages(conversation_history)
+
     answer_text, raw = _call_ollama_chat(
         model=model_name, system_prompt=system_prompt, user_prompt=user_prompt,
         intent=intent, num_results=len(results),
+        history_messages=history_messages,
     )
     if answer_text:
-        final = _postprocess_answer(answer_text, citations, intent, lang)
+        final = _postprocess_answer(answer_text, citations, intent, lang, confidence=confidence)
         return LLMAnswer(
             answer=final, model=model_name, used_fallback=False,
-            citations=citations, intent=intent, language_hint=lang, raw=raw,
+            citations=citations, intent=intent, language_hint=lang,
+            raw=raw, confidence=confidence,
         )
     return _extractive_fallback(question, results, intent, lang)
 
@@ -1569,13 +2146,19 @@ def answer_question(
         video_id: Optional[str] = None,
         language_hint: Optional[str] = None,
         video_metadata: Optional[Dict[str, Any]] = None,
+        conversation_history: Optional[List[ConversationTurn]] = None,   # CONV-2
+        graph_context: Optional[str] = None,
+        visual_context: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Backward-compatible wrapper returning a dict."""
     out = synthesize_answer(
         question=question, results=search_results,
         preferred_model=preferred_model, video_id=video_id,
         language_hint=language_hint,
+        graph_context=graph_context,
+        visual_context=visual_context,
         video_metadata=video_metadata,
+        conversation_history=conversation_history,
     )
     return {
         "answer": out.answer,
@@ -1584,6 +2167,7 @@ def answer_question(
         "intent": out.intent,
         "language_hint": out.language_hint,
         "citations": out.citations,
+        "confidence": out.confidence,   # CONF-1
     }
 
 

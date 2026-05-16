@@ -206,22 +206,46 @@ class GraphSearch:
         # ── FAST PATH: speaker-count questions ───────────────────────────────
         # Answer directly from graph PERSON nodes — no LLM call needed.
         _SPEAKER_COUNT_RE = re.compile(
-            r"\b(how many|number of|count of|combien|كم)\b.*\b(speaker|speakers|person|people|voice|voices)\b",
+            r"\b(how many|number of|count of|combien|كم)\b"
+            r".*"
+            r"\b(speaker|speakers|person|people|voice|voices|متحدث|متحدثون|متحدثين|شخص|أشخاص|صوت|أصوات)\b",
             re.IGNORECASE,
         )
-        if _SPEAKER_COUNT_RE.search(question) and self.graph is not None and video_id:
+        # Also catch Arabic-first patterns: "كم من متحدث", "كم شخص يتحدث", "عدد المتحدثين"
+        _SPEAKER_COUNT_AR_RE = re.compile(
+            r"(كم\s*(من\s*)?(متحدث|متحدثون|متحدثين|شخص|أشخاص|صوت|أصوات)|"
+            r"عدد\s*(المتحدثين|الأشخاص|الأصوات)|"
+            r"(متحدث|شخص|صوت)\s*في\s*الفيديو)",
+            re.IGNORECASE,
+        )
+        # Detect language of question for the answer
+        _q_ar_chars = sum(1 for c in question if "\u0600" <= c <= "\u06FF")
+        _q_is_arabic = _q_ar_chars >= max(1, len(question.replace(" ", "")) * 0.15)
+
+        if (_SPEAKER_COUNT_RE.search(question) or _SPEAKER_COUNT_AR_RE.search(question)) \
+                and self.graph is not None and video_id:
             try:
                 speakers = self.graph.get_speakers_for_video(video_id)
                 n = len(speakers)
                 names = [s["name"] for s in speakers]
-                if n == 0:
-                    answer = ("No speakers were identified in the graph for this video. "
-                              "Try calling POST /graph/enrich/{video_id} to populate speaker nodes.")
-                elif n == 1:
-                    answer = f"There is **1 speaker** in this video: {names[0]}."
+                if _q_is_arabic:
+                    if n == 0:
+                        answer = ("لم يتم التعرف على أي متحدث في هذا الفيديو. "
+                                  "جرّب إعادة الفهرسة لتحليل المتحدثين.")
+                    elif n == 1:
+                        answer = f"يوجد **متحدث واحد** في هذا الفيديو: {names[0]}."
+                    else:
+                        formatted = "، ".join(f"**{nm}**" for nm in names[:-1]) + f" و**{names[-1]}**"
+                        answer = f"يوجد **{n} متحدثين** في هذا الفيديو: {formatted}."
                 else:
-                    formatted = ", ".join(f"**{nm}**" for nm in names[:-1]) + f" and **{names[-1]}**"
-                    answer = f"There are **{n} speakers** in this video: {formatted}."
+                    if n == 0:
+                        answer = ("No speakers were identified in the graph for this video. "
+                                  "Try calling POST /graph/enrich/{video_id} to populate speaker nodes.")
+                    elif n == 1:
+                        answer = f"There is **1 speaker** in this video: {names[0]}."
+                    else:
+                        formatted = ", ".join(f"**{nm}**" for nm in names[:-1]) + f" and **{names[-1]}**"
+                        answer = f"There are **{n} speakers** in this video: {formatted}."
                 logger.info("speaker-count fast-path: %d speakers for video=%s", n, video_id)
                 return {
                     "answer": answer,
@@ -322,53 +346,41 @@ class GraphSearch:
                     )
 
             elif intent == "yes_no" and video_id:
-                # Broad scan: all speech chunks for the video + semantic hits
+                # Semantic hits only — full transcript scan adds latency without
+                # meaningful quality gain for yes/no questions. Cap at top-12.
                 try:
-                    all_chunks = self.vstore.get_all_chunks_for_video(
-                        video_id=video_id, speech_only=True,
-                    )
-                    logger.info("yes_no full_scan: %d speech chunks", len(all_chunks))
-                    # Semantic hits on top (may have higher scores for reranking)
-                    semantic_hits = self._vector_search(
-                        question, video_id=video_id,
-                        top_k=max(top_k or self.cfg.vector_top_k, 20),
-                    )
-                    # Merge: semantic hits first (they carry relevance scores), then full scan
-                    seen = {getattr(h, "chunk_id", None) for h in semantic_hits}
-                    for h in all_chunks:
-                        cid = getattr(h, "chunk_id", None)
-                        if cid not in seen:
-                            semantic_hits.append(h)
-                            seen.add(cid)
-                    vector_hits = semantic_hits
-                except Exception as exc:
-                    logger.warning("yes_no full_scan failed: %s", exc)
                     vector_hits = self._vector_search(
                         question, video_id=video_id,
-                        top_k=max(top_k or self.cfg.vector_top_k, 20),
+                        top_k=max(top_k or self.cfg.vector_top_k, 12),
                     )
-                # Rerank the merged pool
-                if self.cfg.use_reranker and self.reranker is not None and vector_hits:
+                    logger.info("yes_no semantic search: %d hits", len(vector_hits))
+                except Exception as exc:
+                    logger.warning("yes_no search failed: %s", exc)
+                    vector_hits = []
+                # Rerank only if result set is small enough (≤ 8) to stay fast
+                if self.cfg.use_reranker and self.reranker is not None and 0 < len(vector_hits) <= 8:
                     vector_hits = self._safe_rerank(question, vector_hits)
 
             else:
-                # Normal hybrid semantic search
+                # Normal hybrid semantic search.
+                # NOTE: results coming from VideoStore.search() have already been
+                # reranked by _do_search_sync in main.py (cross-encoder, ~18-24 s).
+                # Running the reranker a second time here gives no quality gain and
+                # doubles the CPU cost — skip it.
                 effective_top_k = top_k or self.cfg.vector_top_k
                 vector_hits = self._vector_search(
                     question, video_id=video_id,
                     top_k=effective_top_k,
                 )
-                if self.cfg.use_reranker and self.reranker is not None and vector_hits:
-                    vector_hits = self._safe_rerank(question, vector_hits)
 
         # LLM synthesis
-        answer, citations, model_used = self._synthesize(
-            question=question,
-            graph_res=graph_res,
-            vector_hits=vector_hits,
-            language=language,
-            intent=intent,
-        )
+        # Skip internal LLM synthesis — the main stream endpoint already injects
+        # graph context into its own LLM call. Running a second full LLM here
+        # added ~40-55s of latency for zero quality gain.
+        # We only need: graph context_text (for the stream prompt) + vector hits.
+        citations = self._build_citations(vector_hits, graph_res)
+        answer = ""
+        model_used = "none"
 
         elapsed = time.time() - t0
         logger.info(

@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Pricing — askVGIA</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com"/>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+  <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css"/>
+  <link rel="stylesheet" href="/app-assets/css/style.css?v=3"/>
+  <link rel="stylesheet" href="/app-assets/css/pages.css?v=3"/>
+  <style>
+    .pricing-hero { text-align: center; max-width: 600px; margin: 0 auto 28px; }
+    .pricing-hero h1 {
+      font-size: clamp(28px, 3.4vw, 38px);
+      font-weight: 700;
+      letter-spacing: -1px;
+      margin-bottom: 10px;
+    }
+    .pricing-hero h1 .accent {
+      background: linear-gradient(135deg, var(--brand-light), #c084fc);
+      -webkit-background-clip: text;
+      background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .pricing-hero p {
+      font-size: 14.5px;
+      color: var(--text-muted);
+      line-height: 1.6;
+    }
+
+    .compare-row {
+      display: flex; justify-content: center;
+      margin-top: 28px;
+      font-size: 12.5px; color: var(--text-muted);
+    }
+    .compare-row a {
+      color: var(--brand-light);
+      text-decoration: none;
+      font-weight: 500;
+    }
+    .compare-row a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="app">
+
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <a href="/" class="logo">
+          <svg width="26" height="26" viewBox="0 0 32 32" fill="none"><rect x="2" y="2" width="28" height="28" rx="8" fill="url(#sbLogoGrad)"/><path d="M11 12L16 22L21 12" stroke="white" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><defs><linearGradient id="sbLogoGrad" x1="0" y1="0" x2="32" y2="32"><stop offset="0%" stop-color="#8b85ff"/><stop offset="100%" stop-color="#6C5CE7"/></linearGradient></defs></svg>
+          <span class="logo-text">ask<span class="lt-accent">VGIA</span></span>
+        </a>
+        <div class="sidebar-section-label">Workspace</div>
+        <nav class="sidebar-menu">
+          <a href="/app/index.html" class="menu-item"><i class="fa-solid fa-comments"></i><span class="menu-label">Ask</span></a>
+          <a href="/app/my-videos.html" class="menu-item"><i class="fa-solid fa-film"></i><span class="menu-label">My Videos</span></a>
+          <a href="/app/upload.html" class="menu-item"><i class="fa-solid fa-cloud-arrow-up"></i><span class="menu-label">Upload</span></a>
+          <a href="/app/history.html" class="menu-item"><i class="fa-solid fa-clock-rotate-left"></i><span class="menu-label">History</span></a>
+        </nav>
+        <div class="sidebar-section-label">Account</div>
+        <nav class="sidebar-menu">
+          <a href="/app/pricing.html" class="menu-item active"><i class="fa-solid fa-gem"></i><span class="menu-label">Pricing</span></a>
+          <a href="/app/settings.html" class="menu-item"><i class="fa-solid fa-gear"></i><span class="menu-label">Settings</span></a>
+        </nav>
+      </div>
+      <div class="sidebar-bottom">
+        <a href="/" class="menu-item logout"><i class="fa-solid fa-arrow-right-from-bracket"></i><span class="menu-label">Sign out</span></a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-title">
+          <span class="crumb">Account</span><span class="crumb-sep">/</span><h1>Pricing</h1>
+        </div>
+        <div class="top-actions">
+          <button class="icon-btn" id="theme-toggle"><i class="fa-regular fa-moon"></i></button>
+          <button class="icon-btn" id="notif-btn"><i class="fa-regular fa-bell"></i><span class="notif-dot"></span></button>
+          <div class="user-menu" id="user-menu">
+            <div class="user-avatar">A</div>
+            <span class="user-name">Aman</span>
+            <i class="fa-solid fa-chevron-down"></i>
+            <div class="dropdown-menu" id="user-dropdown">
+              <a href="/app/settings.html"><i class="fa-solid fa-user"></i> Profile</a>
+              <a href="/app/settings.html"><i class="fa-solid fa-gear"></i> Settings</a>
+              <a href="/app/pricing.html"><i class="fa-solid fa-gem"></i> Upgrade</a>
+              <div class="dropdown-divider"></div>
+              <a href="/" class="danger"><i class="fa-solid fa-arrow-right-from-bracket"></i> Sign out</a>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div class="content-wrapper single-column">
+
+        <div class="pricing-hero">
+          <h1>Plans that scale with <span class="accent">your video library.</span></h1>
+          <p>Start free. Upgrade when you need unlimited videos, priority indexing, or team workspaces. Cancel anytime.</p>
+        </div>
+
+        <div class="pricing-toggle">
+          <span>Monthly</span>
+          <div class="toggle-switch" id="billing-toggle"></div>
+          <span>Yearly <small>−20%</small></span>
+        </div>
+
+        <div class="pricing-grid">
+
+          <div class="pricing-card">
+            <div class="pricing-header">
+              <h3>Free</h3>
+              <p>Try askVGIA on a few videos</p>
+            </div>
+            <div class="pricing-price">
+              <span class="price">$0</span>
+              <span class="period">/ month</span>
+            </div>
+            <ul class="pricing-features">
+              <li><i class="fa-solid fa-check"></i> 3 videos per month</li>
+              <li><i class="fa-solid fa-check"></i> 10 questions per video</li>
+              <li><i class="fa-solid fa-check"></i> Basic transcript + search</li>
+              <li><i class="fa-solid fa-check"></i> 720p video support</li>
+              <li class="missing"><i class="fa-solid fa-xmark"></i> Priority indexing</li>
+              <li class="missing"><i class="fa-solid fa-xmark"></i> Team workspaces</li>
+            </ul>
+            <button class="pricing-btn outline">Get started</button>
+          </div>
+
+          <div class="pricing-card popular">
+            <span class="popular-badge">Most popular</span>
+            <div class="pricing-header">
+              <h3>Pro</h3>
+              <p>For creators &amp; researchers</p>
+            </div>
+            <div class="pricing-price">
+              <span class="price" id="pro-price">$19</span>
+              <span class="period">/ month</span>
+            </div>
+            <ul class="pricing-features">
+              <li><i class="fa-solid fa-check"></i> Unlimited videos</li>
+              <li><i class="fa-solid fa-check"></i> Unlimited questions</li>
+              <li><i class="fa-solid fa-check"></i> Multimodal index (OCR + vision)</li>
+              <li><i class="fa-solid fa-check"></i> 4K video support</li>
+              <li><i class="fa-solid fa-check"></i> Priority indexing queue</li>
+              <li class="missing"><i class="fa-solid fa-xmark"></i> Team workspaces</li>
+            </ul>
+            <button class="pricing-btn primary">Upgrade to Pro</button>
+          </div>
+
+          <div class="pricing-card">
+            <div class="pricing-header">
+              <h3>Team</h3>
+              <p>For organizations</p>
+            </div>
+            <div class="pricing-price">
+              <span class="price" id="team-price">$49</span>
+              <span class="period">/ user/mo</span>
+            </div>
+            <ul class="pricing-features">
+              <li><i class="fa-solid fa-check"></i> Everything in Pro</li>
+              <li><i class="fa-solid fa-check"></i> Shared workspaces</li>
+              <li><i class="fa-solid fa-check"></i> Shared video library</li>
+              <li><i class="fa-solid fa-check"></i> Admin controls &amp; roles</li>
+              <li><i class="fa-solid fa-check"></i> SSO &amp; audit logs</li>
+              <li><i class="fa-solid fa-check"></i> Dedicated support</li>
+            </ul>
+            <button class="pricing-btn outline">Contact sales</button>
+          </div>
+        </div>
+
+        <div class="compare-row">
+          Need a custom limit or on-prem deployment? <a href="#">Talk to us →</a>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script src="/app-assets/js/main.js?v=3"></script>
+</body>
+</html>

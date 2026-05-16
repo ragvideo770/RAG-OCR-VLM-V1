@@ -142,10 +142,11 @@ class Settings(BaseSettings):
 
     # Primary model: moondream2 — CPU-friendly, ~2GB, no VRAM needed.
     # Fallback: smolvlm:2.2b (also CPU-friendly, ~4GB RAM)
-    vlm_primary_model: str = "qwen2.5vl:3b"
-    vlm_fallback_models: List[str] = Field(
-        default_factory=lambda: ["smolvlm:2.2b"]
-    )
+    vlm_primary_model: str = "moondream:latest"
+    vlm_fallback_models: list = ["qwen2.5vl:3b"]
+    #vlm_fallback_models: List[str] = Field(
+      #  default_factory=lambda: ["smolvlm:2.2b"]
+    #)
 
     # BUG-2 FIX: "ollama" is the correct backend — NOT "mock".
     # The mock was triggered because Ollama had no vision model pulled.
@@ -189,7 +190,7 @@ class Settings(BaseSettings):
     # ── LLM ───────────────────────────────────────────────────────────
     ollama_base_url: str = "http://localhost:11434"
     ollama_chat_model: str = "qwen3.5:2b"
-    ollama_vision_model: str = "qwen2.5vl:3b"   # now properly set
+    ollama_vision_model: str = "moondream:latest"   # now properly set
 
     # ── Answering ─────────────────────────────────────────────────────
     answer_max_evidence: int = 4
@@ -217,7 +218,7 @@ class Settings(BaseSettings):
     graph_community_summarize: bool = True
     graph_max_communities: int = 50
     graph_community_min_size: int = 2              # FIX: was likely too high
-    graph_extractor_max_workers: int = 4  # 3-4 sur CPU, plus si tu as un GPU costaud
+    graph_extractor_max_workers: int = 1  # 3-4 sur CPU, plus si tu as un GPU costaud
 
     # Search
     graph_local_hops: int = 1

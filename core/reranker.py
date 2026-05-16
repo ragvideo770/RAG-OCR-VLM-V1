@@ -274,7 +274,17 @@ class CrossEncoderReranker:
         effective_top = top_k if top_k is not None else (top_n or len(results))
 
         if not self._loaded:
-            logger.warning("Reranker not loaded, returning original order.")
+            logger.warning("Reranker not loaded — falling back to embedding score ranking.")
+            # Sort by the best available score from vector search so at least
+            # ordering and top-k trimming are meaningful (not random retrieval order).
+            def _raw_score(r):
+                s = _get(r, "score", None)
+                return float(s) if s is not None else 0.0
+            sorted_results = sorted(results, key=_raw_score, reverse=True)
+            return sorted_results[:effective_top]
+
+        # Skip scoring overhead for trivial cases
+        if len(results) <= 1:
             return results[:effective_top]
 
         t0 = time.perf_counter()

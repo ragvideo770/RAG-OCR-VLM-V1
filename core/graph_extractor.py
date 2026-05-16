@@ -147,6 +147,7 @@ def _get_spacy(lang: str) -> Optional[Any]:
 
 # --- CALL 1: ENTITIES ONLY -------------------------------------------
 ENTITY_PROMPT = """\
+/nothink
 Extract named entities from the transcript segment below.
 Return ONLY a JSON array — no preamble, no markdown, no extra text.
 
@@ -177,6 +178,7 @@ JSON array:"""
 
 # --- CALL 2: RELATIONS ONLY (given the entity list) ------------------
 RELATION_PROMPT = """\
+/nothink
 Given these entities extracted from a transcript segment:
 {entity_names}
 
@@ -315,6 +317,8 @@ class GraphExtractor:
 
         if not entity_raw:  # catches None AND empty list []
             if self.cfg.use_heuristic_fallback:
+                logger.info("Entity LLM returned empty/None → heuristic fallback for chunk %s",
+                            self._safe(chunk, "chunk_id", "?"))
                 raw_full = self._heuristic_extract_full(text, lang)
                 return self._build_entities_and_relations(chunk, raw_full)
             else:
@@ -514,12 +518,19 @@ class GraphExtractor:
                 logger.warning("Ollama entity call HTTP %d", resp.status_code)
                 return None, elapsed
             raw_text = (resp.json().get("response") or "").strip()
+            logger.info("Ollama entity raw_text (first 300): %s", raw_text[:300])
             parsed = self._safe_json_parse(raw_text)
             if isinstance(parsed, list):
                 return parsed, elapsed
             if isinstance(parsed, dict):
                 items = parsed.get("entities") or parsed.get("items") or []
+                # FIX-2: LLM may return a single entity object instead of a
+                # list (e.g. {"name": "X", "type": "Y"}).  Wrap it so the
+                # caller always gets a list.
+                if not items and parsed.get("name"):
+                    items = [parsed]
                 return items, elapsed
+            logger.info("Entity LLM parse failed (raw: %.100s) → heuristic fallback will trigger", raw_text)
             return None, elapsed
         except requests.Timeout:
             elapsed = time.time() - t0
@@ -628,10 +639,14 @@ class GraphExtractor:
     def _safe_json_parse(text: str) -> Optional[Any]:
         """
         Robust JSON parse:
+          0. Strip Qwen3/3.5 <think>...</think> blocks first
           1. Direct json.loads
           2. Strip code fences then parse
           3. Extract first [...] or {...} block
         """
+        # Strip thinking tags — qwen3.5:2b emits them even with think=False
+        text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+        text = re.sub(r"</?think>", "", text).strip()
         try:
             return json.loads(text)
         except Exception:

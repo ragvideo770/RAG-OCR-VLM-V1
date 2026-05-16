@@ -557,15 +557,16 @@ class SemanticSplitDetector:
         try:
             from sentence_transformers import SentenceTransformer
             # Use local model instead of downloading
-            self.model = SentenceTransformer(
-                "./models/paraphrase-multilingual-MiniLM-L12-v2"
-            )
+            import pathlib as _pathlib
+            _project_root = _pathlib.Path(__file__).resolve().parent.parent
+            _model_path = _project_root / "models" / "paraphrase-multilingual-MiniLM-L12-v2"
+            self.model = SentenceTransformer(str(_model_path))
             self._available = True
             logger.info("SemanticSplitDetector loaded (MiniLM multilingual) from local path")
         except ImportError:
             logger.debug("sentence-transformers not installed, semantic splitting disabled")
         except Exception as exc:
-            logger.debug("SemanticSplitDetector load failed: %s", exc)
+            logger.warning("SemanticSplitDetector load failed: %s", exc, exc_info=True)
     @property
     def available(self) -> bool:
         return self._available

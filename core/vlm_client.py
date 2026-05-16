@@ -145,9 +145,23 @@ class OllamaVLMBackend(_BaseVLMBackend):
         try:
             r = self._session.get(f"{self.config.ollama_base_url}/api/tags",
                                   timeout=3.0)
-            return r.status_code == 200
+            if r.status_code != 200:
+                logger.warning("Ollama is not reachable at %s — is it running?",
+                               self.config.ollama_base_url)
+                return False
+            # Also verify the primary model is actually pulled
+            pulled = [m.get("name", "") for m in r.json().get("models", [])]
+            primary = self.config.primary_model
+            if pulled and primary not in pulled:
+                logger.warning(
+                    "Ollama is running but model '%s' is not pulled. "
+                    "Available models: %s. Run: ollama pull %s",
+                    primary, pulled, primary,
+                )
+                # Still return True — Ollama can serve fallback models that are pulled
+            return True
         except Exception as e:
-            logger.debug("Ollama health check failed: %s", e)
+            logger.warning("Ollama health check failed: %s — is Ollama running?", e)
             return False
 
     def list_models(self) -> List[str]:
@@ -217,12 +231,12 @@ class TransformersVLMBackend(_BaseVLMBackend):
     name = "transformers"
 
     _HF_REPO_MAP = {
-        VLMModel.QWEN25_VL_7B.value:  "Qwen/Qwen2.5-VL-7B-Instruct",
-        VLMModel.QWEN25_VL_3B.value:  "Qwen/Qwen2.5-VL-3B-Instruct",
-        VLMModel.SMOLVLM_22B.value:   "HuggingFaceTB/SmolVLM-2.2B-Instruct",
-        VLMModel.MOONDREAM2.value:    "vikhyatk/moondream2",
-        VLMModel.INTERNVL3_8B.value:  "OpenGVLab/InternVL3-8B",
-        VLMModel.MINICPM_V_26.value:  "openbmb/MiniCPM-V-2_6",
+        "qwen2.5vl:7b":     "Qwen/Qwen2.5-VL-7B-Instruct",
+        "qwen2.5vl:3b":     "Qwen/Qwen2.5-VL-3B-Instruct",
+        "smolvlm:2.2b":     "HuggingFaceTB/SmolVLM-2.2B-Instruct",
+        "moondream:latest": "vikhyatk/moondream2",
+        "internvl3:8b":     "OpenGVLab/InternVL3-8B",
+        "minicpm-v:2.6":    "openbmb/MiniCPM-V-2_6",
     }
 
     def __init__(self, config: VLMConfig):
@@ -253,9 +267,13 @@ class TransformersVLMBackend(_BaseVLMBackend):
         if device == "auto":
             device = "cuda" if self._torch.cuda.is_available() else "cpu"
         dtype = self._torch.float16 if device == "cuda" else self._torch.float32
-        self._loaded_processor = AutoProcessor.from_pretrained(repo)
+        self._loaded_processor = AutoProcessor.from_pretrained(
+            repo, trust_remote_code=True
+        )
         self._loaded_model = AutoModelForVision2Seq.from_pretrained(
-            repo, torch_dtype=dtype, device_map="auto" if device == "cuda" else None
+            repo, torch_dtype=dtype,
+            device_map="auto" if device == "cuda" else None,
+            trust_remote_code=True,
         )
         if device == "cpu":
             self._loaded_model = self._loaded_model.to(device)
@@ -421,7 +439,37 @@ class VLMClient:
             "transformers": TransformersVLMBackend,
             "openai": OpenAIVLMBackend,
         }
+
+        # For Ollama (preferred backend), retry a few times to handle the
+        # case where the app starts before Ollama HTTP server is fully ready.
+        if preferred == VLMBackend.OLLAMA.value:
+            ollama_retries = 3
+            for attempt in range(ollama_retries):
+                try:
+                    b = OllamaVLMBackend(self.config)
+                    if b.is_available():
+                        logger.info("Ollama backend ready (attempt %d/%d)", attempt + 1, ollama_retries)
+                        return b
+                    if attempt < ollama_retries - 1:
+                        logger.warning(
+                            "Ollama not ready yet (attempt %d/%d), retrying in 2s...",
+                            attempt + 1, ollama_retries,
+                        )
+                        time.sleep(2.0)
+                except Exception as e:
+                    logger.warning("Ollama init attempt %d/%d failed: %s", attempt + 1, ollama_retries, e)
+                    if attempt < ollama_retries - 1:
+                        time.sleep(2.0)
+            logger.warning(
+                "Ollama not reachable after %d attempts at %s. "
+                "Make sure Ollama is running BEFORE starting this app (`ollama serve`). "
+                "Falling back to next available backend.",
+                ollama_retries, self.config.ollama_base_url,
+            )
+
         for kind in order:
+            if kind == "ollama" and preferred == VLMBackend.OLLAMA.value:
+                continue  # already tried above with retries
             try:
                 b = mapping[kind](self.config)
                 if b.is_available():
@@ -432,8 +480,7 @@ class VLMClient:
 
         logger.warning(
             "No VLM backend available (tried: %s) — falling back to MOCK. "
-            "Install Ollama (`ollama pull qwen2.5vl:7b`) or "
-            "`pip install transformers torch`.",
+            "Make sure Ollama is running: `ollama serve`",
             ", ".join(order),
         )
         return MockVLMBackend(self.config)

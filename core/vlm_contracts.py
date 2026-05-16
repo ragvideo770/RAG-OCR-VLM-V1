@@ -51,7 +51,7 @@ class VLMModel(str, Enum):
     QWEN25_VL_3B = "qwen2.5vl:3b"         # ~6 GB — good multilingual
     INTERNVL3_8B = "internvl3:8b"         # strong VQA
     SMOLVLM_22B  = "smolvlm:2.2b"         # ~4 GB — fast fallback
-    MOONDREAM2   = "qwen2.5vl:3b"           # ~2 GB — CPU-friendly
+    MOONDREAM2   = "moondream:latest"           # ~2 GB — CPU-friendly
     MINICPM_V_26 = "minicpm-v:2.6"        # ~8 GB — strong at text extraction
 
 
