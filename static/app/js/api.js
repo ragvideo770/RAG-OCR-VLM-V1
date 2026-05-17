@@ -309,6 +309,35 @@ function _linkifyTimestamps(htmlText) {
   });
 }
 
+/**
+ * Strip raw JSON/dict/metadata leakage from visual frame text.
+ * Handles patterns like:
+ *   {'text': 'Hello', 'authority': 'Joanne', 'time': '...'}
+ *   {frame: 0 text: My cousin ... authority: 0.0 language: en confidence: 0.83}
+ */
+function cleanVisualText(raw) {
+  if (!raw) return '';
+  const s = raw.trim();
+  const hasTextKey = s.includes("'text'") || s.includes('"text"');
+  if (s.startsWith('{') || s.startsWith('[') || hasTextKey) {
+    // Try quoted: 'text': 'Hello world'
+    const m = s.match(/['"](text)['"]\s*:\s*['"]([^'"]{4,})['"]/);
+    if (m) return m[2].trim();
+    // Try unquoted: text: Hello world authority: 0.0
+    const m2 = s.match(/text\s*:\s*(.+?)(?:\s+\w+\s*[:{]|$)/i);
+    if (m2) {
+      const cand = m2[1].trim().replace(/^['"]|['"]$/g, '');
+      if (cand.length > 4) return cand;
+    }
+    return '';
+  }
+  // Strip trailing {frame: ...} noise
+  let out = s.replace(/\s*\{[^}]{0,200}\}\s*$/, '').trim();
+  // Strip trailing metadata key:value pairs
+  out = out.replace(/\s+(authority|confidence|language|score|confidence_level)\s*:\s*\S+.*$/i, '').trim();
+  return out;
+}
+
 function renderChunkPanel(answerEl, answerText, chunks, videoId, question) {
   if (!answerEl) return;
   const audioChunks   = chunks.filter(c => (c.chunk_type || 'speech') !== 'visual');
@@ -324,17 +353,17 @@ function renderChunkPanel(answerEl, answerText, chunks, videoId, question) {
     // visual-specific fields flattened by the backend into display_text.
     const getChunkText = (c, isVisual) => {
       if (isVisual) {
-        return (
-          c.display_text   ||
-          c.short_caption  ||
-          c.caption        ||
-          c.ocr_text       ||
-          c.description    ||
-          c.label          ||
-          c.text           ||
-          c.content        ||
-          ''
-        ).trim();
+        // Each candidate is passed through cleanVisualText to strip raw JSON/metadata leaks
+        const candidates = [
+          c.display_text, c.short_caption, c.caption,
+          c.ocr_text, c.description, c.label, c.text, c.content
+        ];
+        for (const raw of candidates) {
+          if (!raw) continue;
+          const cleaned = cleanVisualText(String(raw));
+          if (cleaned.length > 3) return cleaned;
+        }
+        return '';
       }
       return (c.text || c.content || c.caption || '').trim();
     };

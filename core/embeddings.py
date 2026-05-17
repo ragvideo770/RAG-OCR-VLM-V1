@@ -738,6 +738,7 @@ class QueryExpander:
         return None
 
 
+class KeyPointsEmbedder:
     def __init__(self, bge: BGEM3Engine):
         self.bge = bge
 

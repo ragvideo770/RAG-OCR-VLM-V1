@@ -385,7 +385,7 @@
               onclick="sessionStorage.setItem('selectedVideo','${esc(item.videoId)}');window.location.href='/app/index.html'">
               <i class="fa-solid fa-arrow-up-right-from-square"></i>
             </button>
-            <button class="btn-icon" title="Delete" onclick="deleteItem(${item.id})">
+            <button class="btn-icon" title="Delete" onclick="deleteItem('${item.id}')">
               <i class="fa-solid fa-trash"></i>
             </button>
           </div>

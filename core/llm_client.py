@@ -274,6 +274,29 @@ LOW_CONF_THRESHOLD = 0.22   # was 0.35 — lower to avoid false positives on par
 # HELPERS
 # ─────────────────────────────────────────────────────────────────────
 
+
+def _clean_visual_text_for_llm(raw):
+    """Strip raw JSON/dict/metadata leakage from visual frame text before feeding to LLM."""
+    import re as _re2
+    if not raw:
+        return raw
+    s = raw.strip()
+    has_text_key = ("'text'" in s) or '"text"' in s
+    if s.startswith(("{", "[")) or has_text_key:
+        m = _re2.search(r"""['"](text)['"]\s*:\s*['"]([^'\"]{4,})['"]""", s)
+        if m:
+            return m.group(2).strip()
+        m = _re2.search(r"""\btext\b\s*:\s*(.+?)(?:\s+\w+\s*[:{]|$)""", s, _re2.IGNORECASE)
+        if m:
+            cand = m.group(1).strip().strip("'\"")
+            if len(cand) > 4:
+                return cand
+        return ""
+    s = _re2.sub(r"\s*\{[^}]{0,200}\}\s*$", "", s).strip()
+    s = _re2.sub(r"\s+(authority|confidence|language|score|confidence_level)\s*:\s*\S+.*$",
+                 "", s, flags=_re2.IGNORECASE).strip()
+    return s
+
 def _cfg(name: str, default: Any) -> Any:
     if settings is None:
         return default
@@ -1117,7 +1140,11 @@ def _compress_results_for_prompt(
             lang_line = f"  Language: {lang}\n"
         chunk_type = c.get("chunk_type") or "speech"
         type_line = "  Type: visual frame\n" if chunk_type == "visual" else ""
-        text = (c.get("matched_text") or c.get("text") or "").strip()
+        raw_text = (c.get("matched_text") or c.get("text") or "").strip()
+        # Strip raw JSON/metadata leakage from visual chunk text before sending to LLM
+        if chunk_type == "visual" and raw_text:
+            raw_text = _clean_visual_text_for_llm(raw_text)
+        text = raw_text
         if len(text) > 320:
             text = text[:317] + "..."
         block = (
@@ -1685,20 +1712,18 @@ def _list_models() -> List[Dict[str, Any]]:
 
 
 def _choose_model(preferred_model: Optional[str] = None) -> Optional[str]:
+    # If a model is explicitly configured, trust it and pass it directly to
+    # Ollama without requiring it to appear in /api/tags (list may lag or
+    # use a different tag format than the configured name).
+    if preferred_model and preferred_model.strip():
+        logger.debug("_choose_model: using configured model %r directly", preferred_model.strip())
+        return preferred_model.strip()
+
     models = _list_models()
     if not models:
         logger.warning("No Ollama models found!")
         return None
     exact_names = {m["name"]: m for m in models}
-    if preferred_model:
-        preferred_model = preferred_model.strip()
-        if preferred_model in exact_names:
-            return preferred_model
-        pref_family = _extract_model_family(preferred_model)
-        family_matches = [m for m in models if m["family"] == pref_family]
-        if family_matches:
-            family_matches.sort(key=lambda x: (x["size_billions"], x["name"]))
-            return family_matches[0]["name"]
     for candidate in PREFERRED_MODEL_PRIORITY:
         if candidate in exact_names:
             return candidate
@@ -1906,6 +1931,9 @@ def stream_answer(
         messages.extend(history_messages)
     messages.append({"role": "user", "content": user_prompt})
 
+    # summary/translate/list push more tokens (longer system prompt + excerpts + Arabic text)
+    _num_ctx = 8192 if intent in ("summary", "translate", "list") else 4096
+
     base = _get_ollama_base_url()
     url = f"{base}/api/chat"
     payload = {
@@ -1916,7 +1944,7 @@ def stream_answer(
         "options": {
             "temperature": _get_temperature(intent),
             "num_predict": _get_num_predict(intent, len(results)),
-            "num_ctx": 4096,
+            "num_ctx": _num_ctx,
             "top_p": DEFAULT_TOP_P,
             "repeat_penalty": DEFAULT_REPEAT_PENALTY,
             "seed": _get_seed(),
@@ -1951,6 +1979,14 @@ def stream_answer(
 
         full_answer = "".join(accumulated)
         logger.info("Stream OK | model=%s | intent=%s | chars=%d", model_name, intent, len(full_answer))
+
+        # EMPTY-ANSWER FIX: if model returned nothing, fall back to extractive answer
+        if not full_answer.strip():
+            logger.warning("Stream returned empty answer — triggering extractive fallback | model=%s | intent=%s", model_name, intent)
+            fb = _extractive_fallback(question, results, intent, lang, video_metadata=video_metadata)
+            yield f"data: {json.dumps({'token': fb.answer, 'done': False})}\n\n"
+            yield f"data: {json.dumps({'token': '', 'done': True, 'used_fallback': True, 'citations': fb.citations, 'confidence': fb.confidence})}\n\n"
+            return
 
         # CONF-2: append disclaimer on streamed answer if low confidence
         if confidence < LOW_CONF_THRESHOLD:
@@ -2119,9 +2155,35 @@ def _extractive_fallback(
         results: List[Any],
         intent: str,
         language_hint: str,
+        video_metadata: Optional[Dict[str, Any]] = None,
 ) -> LLMAnswer:
     _, citations = _compress_results_for_prompt(results, max_items=8, question=question)
     confidence = _confidence_score(citations)   # CONF-3
+
+    # For summary intent: if we have a stored video summary, return it directly
+    if intent == "summary" and video_metadata:
+        stored_summary = (video_metadata.get("summary") or "").strip()
+        title = (video_metadata.get("title") or "").strip()
+        topics = video_metadata.get("topics") or []
+        if stored_summary:
+            if language_hint == "ar":
+                header = f"**{title}**\n\n" if title else ""
+                topics_line = f"\n\n**المواضيع:** {', '.join(topics[:6])}" if topics else ""
+                answer = header + stored_summary + topics_line
+            elif language_hint == "fr":
+                header = f"**{title}**\n\n" if title else ""
+                topics_line = f"\n\n**Thèmes :** {', '.join(topics[:6])}" if topics else ""
+                answer = header + stored_summary + topics_line
+            else:
+                header = f"**{title}**\n\n" if title else ""
+                topics_line = f"\n\n**Topics:** {', '.join(topics[:6])}" if topics else ""
+                answer = header + stored_summary + topics_line
+            return LLMAnswer(
+                answer=answer, model=None, used_fallback=True,
+                citations=citations, intent=intent, language_hint=language_hint,
+                raw=None, confidence=max(confidence, 0.5),
+            )
+
     if not citations:
         no_result_msg = {
             "ar": "لم أجد أي مقاطع ذات صلة بسؤالك في هذا الفيديو.",

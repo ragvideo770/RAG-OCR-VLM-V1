@@ -518,6 +518,35 @@ def _resolve_rerank_top_k(requested_top_k: Optional[int], candidate_count: int) 
     return max(1, min(int(requested_top_k), candidate_count))
 
 
+def _clean_visual_text(raw):
+    """Remove raw JSON/dict/metadata leakage from visual chunk text fields."""
+    import re as _re
+    if not raw:
+        return raw
+    s = raw.strip()
+    has_text_key = ("'text'" in s) or ('"text"' in s)
+    if s.startswith(('{', '[')) or has_text_key:
+        # quoted value: 'text': 'Hello world'  or  "text": "Hello"
+        m = _re.search(r"""['"](text)['"]\s*:\s*['"]([^'"]{4,})['"]""", s)
+        if m:
+            return m.group(2).strip()
+        # unquoted: text: Hello world authority: 0.0
+        m = _re.search(r"""\btext\b\s*:\s*(.+?)(?:\s+\w+\s*[:{]|$)""", s, _re.IGNORECASE)
+        if m:
+            cand = m.group(1).strip().strip("'\"")
+            if len(cand) > 4:
+                return cand
+        return ""
+    # Strip trailing dict noise appended after real text
+    s = _re.sub(r'\s*\{[^}]{0,200}\}\s*$', '', s).strip()
+    # Strip trailing metadata key:value pairs
+    s = _re.sub(
+        r'\s+(authority|confidence|language|score|confidence_level)\s*:\s*\S+.*$',
+        '', s, flags=_re.IGNORECASE
+    ).strip()
+    return s
+
+
 def _normalize_result(r: Any) -> DotDict:
     FIELDS = (
         "chunk_id", "video_id", "text", "original_text", "search_text",
@@ -553,7 +582,7 @@ def _normalize_result(r: Any) -> DotDict:
                 meta = _json.loads(meta)
             except Exception:
                 meta = {}
-        candidates = [
+        raw_candidates = [
             d.get("short_caption") or meta.get("short_caption"),
             d.get("caption")       or meta.get("caption"),
             d.get("ocr_text")      or meta.get("ocr_text"),
@@ -561,7 +590,9 @@ def _normalize_result(r: Any) -> DotDict:
             d.get("label")         or meta.get("label"),
             d.get("text"),
         ]
-        d["display_text"] = next((c for c in candidates if c and str(c).strip()), "")
+        # Clean each candidate to strip raw JSON/metadata leakage
+        cleaned = [_clean_visual_text(str(c)) if c else "" for c in raw_candidates]
+        d["display_text"] = next((c for c in cleaned if c and c.strip()), "")
     d["start_fmt"] = _format_ts(d.get("start_time"))
     d["end_fmt"]   = _format_ts(d.get("end_time"))
     return d

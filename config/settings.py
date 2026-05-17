@@ -142,7 +142,7 @@ class Settings(BaseSettings):
 
     # Primary model: moondream2 — CPU-friendly, ~2GB, no VRAM needed.
     # Fallback: smolvlm:2.2b (also CPU-friendly, ~4GB RAM)
-    vlm_primary_model: str = "qwen3-vl:2b"
+    vlm_primary_model: str = "moondream:latest"
     vlm_fallback_models: list = ["moondream:latest"]
     #vlm_fallback_models: List[str] = Field(
       #  default_factory=lambda: ["smolvlm:2.2b"]
@@ -190,7 +190,7 @@ class Settings(BaseSettings):
     # ── LLM ───────────────────────────────────────────────────────────
     ollama_base_url: str = "http://localhost:11434"
     ollama_chat_model: str = "qwen3.5:2b"
-    ollama_vision_model: str = "qwen3-vl:2b"   # now properly set
+    ollama_vision_model: str = "moondream:latest"   # now properly set
 
     # ── Answering ─────────────────────────────────────────────────────
     answer_max_evidence: int = 4
