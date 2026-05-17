@@ -321,6 +321,7 @@ class GraphSearch:
                         semantic_hits = self._vector_search(
                             question, video_id=video_id,
                             top_k=top_k or self.cfg.vector_top_k,
+                            language=language,
                         )
                         seen = {getattr(h, "chunk_id", None) for h in time_hits}
                         for h in semantic_hits:
@@ -337,12 +338,14 @@ class GraphSearch:
                         vector_hits = self._vector_search(
                             question, video_id=video_id,
                             top_k=top_k or self.cfg.vector_top_k,
+                            language=language,
                         )
                 except Exception as exc:
                     logger.warning("timestamp_lookup retrieval failed: %s", exc)
                     vector_hits = self._vector_search(
                         question, video_id=video_id,
                         top_k=top_k or self.cfg.vector_top_k,
+                        language=language,
                     )
 
             elif intent == "yes_no" and video_id:
@@ -352,6 +355,7 @@ class GraphSearch:
                     vector_hits = self._vector_search(
                         question, video_id=video_id,
                         top_k=max(top_k or self.cfg.vector_top_k, 12),
+                        language=language,
                     )
                     logger.info("yes_no semantic search: %d hits", len(vector_hits))
                 except Exception as exc:
@@ -371,6 +375,7 @@ class GraphSearch:
                 vector_hits = self._vector_search(
                     question, video_id=video_id,
                     top_k=effective_top_k,
+                    language=language,
                 )
 
         # LLM synthesis
@@ -408,6 +413,7 @@ class GraphSearch:
     # ─────────────────────────────────────────────────────────────────
     def _vector_search(
         self, question: str, video_id: Optional[str], top_k: int,
+        language: Optional[str] = None,
     ) -> List[Any]:
         if self.vstore is None:
             return []
@@ -419,7 +425,12 @@ class GraphSearch:
                     fn = getattr(self.embedder, fn_name, None)
                     if callable(fn):
                         try:
-                            qe = fn(question)
+                            # Pass language so HyDE generates hypothesis in the right language
+                            import inspect
+                            if "language" in inspect.signature(fn).parameters:
+                                qe = fn(question, language=language)
+                            else:
+                                qe = fn(question)
                             break
                         except Exception:
                             pass
@@ -430,6 +441,7 @@ class GraphSearch:
                 "top_k": top_k,
                 "video_id": video_id,
                 "with_vision": True,
+                "language": language,   # hints BM25/FAISS lang-shard routing
             }
             return self.vstore.search(**search_kwargs) or []
         except Exception as exc:

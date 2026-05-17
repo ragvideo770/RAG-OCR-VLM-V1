@@ -47,7 +47,7 @@ class VLMBackend(str, Enum):
 
 class VLMModel(str, Enum):
     """Canonical names of supported VLMs with known VRAM envelopes."""
-    QWEN25_VL_7B = "qwen2.5vl:7b"         # ~12 GB fp16, ~8 GB int4 — best quality
+    QWEN25_VL_7B = "qwen3-vl:2b"         # ~12 GB fp16, ~8 GB int4 — best quality
     QWEN25_VL_3B = "qwen2.5vl:3b"         # ~6 GB — good multilingual
     INTERNVL3_8B = "internvl3:8b"         # strong VQA
     SMOLVLM_22B  = "smolvlm:2.2b"         # ~4 GB — fast fallback

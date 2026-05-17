@@ -671,47 +671,72 @@ class QueryExpander:
             self._available = False
             logger.debug("QueryExpander: Ollama not reachable — %s", exc)
 
-    def expand(self, query: str, language: str = "en") -> Optional[str]:
-        """Generate a hypothetical answer snippet for the query."""
+    # Language-specific HyDE prompt templates
+    _HYDE_PROMPTS = {
+        "ar": (
+            "بناءً على هذا السؤال حول فيديو، اكتب جملتين مفيدتين "
+            "كما قد تظهران في نص الفيديو أو ترجمته. "
+            "اكتب باللغة العربية فقط.\n"
+            "السؤال: {query}\nالإجابة الافتراضية:"
+        ),
+        "fr": (
+            "Sur la base de cette question à propos d'une vidéo, écris 2 phrases "
+            "qui pourraient apparaître dans la transcription. Sois factuel et concis.\n"
+            "Question: {query}\nRéponse hypothétique:"
+        ),
+        "en": (
+            "Given this question about a video, write a 2-sentence "
+            "hypothetical answer that might appear in the video transcript. "
+            "Be factual and concise.\n"
+            "Question: {query}\nHypothetical answer:"
+        ),
+    }
+
+    @staticmethod
+    def _detect_query_language(query: str) -> str:
+        """Fast language detection from script characters."""
+        ar_chars = sum(1 for c in query if "\u0600" <= c <= "\u06FF")
+        if ar_chars >= max(1, len(query.replace(" ", "")) * 0.15):
+            return "ar"
+        fr_markers = ("est-ce", "qu'il", "qu'elle", " les ", " des ", " une ", " que ", " qui ")
+        if any(m in query.lower() for m in fr_markers):
+            return "fr"
+        return "en"
+
+    def expand(self, query: str, language: Optional[str] = None) -> Optional[str]:
+        """Generate a hypothetical answer snippet for the query in the same language."""
         if not self.available:
             return None
-        if len(query.split()) > 15:
+        if len(query.split()) > 20:  # raised from 15 — Arabic phrases have fewer space-separated tokens
             return None
+
+        lang = language or self._detect_query_language(query)
+        prompt_tmpl = self._HYDE_PROMPTS.get(lang, self._HYDE_PROMPTS["en"])
+        prompt = prompt_tmpl.format(query=query)
 
         try:
             import requests
-            prompt = (
-                f"Given this question about a video, write a 2-sentence "
-                f"hypothetical answer that might appear in the video transcript. "
-                f"Be factual and concise.\n"
-                f"Question: {query}\nHypothetical answer:"
-            )
             r = requests.post(
                 "http://localhost:11434/api/generate",
                 json={
                     "model": self._model_name,
                     "prompt": prompt,
                     "stream": False,
-                    "options": {"num_predict": 100, "temperature": 0.3},
+                    "options": {"num_predict": 120, "temperature": 0.3},
                 },
                 timeout=8,
             )
             if r.status_code == 200:
                 text = r.json().get("response", "").strip()
-                return text[:300] if text else None
+                if text:
+                    logger.debug("HyDE expanded [lang=%s]: %s…", lang, text[:60])
+                    return text[:350]
             else:
                 logger.debug("HyDE expand: Ollama returned %d", r.status_code)
         except Exception as exc:
             logger.debug("HyDE expansion failed: %s", exc)
         return None
 
-
-# ══════════════════════════════════════════════════════════════════════
-# KeyPointsEmbedder
-# ══════════════════════════════════════════════════════════════════════
-
-class KeyPointsEmbedder:
-    """Embed key_points as a summary vector for topic-level retrieval."""
 
     def __init__(self, bge: BGEM3Engine):
         self.bge = bge
@@ -873,7 +898,7 @@ class EmbeddingGenerator:
 
     # ── Query embedding ──────────────────────────────────────────────
 
-    def embed_query(self, text: str) -> QueryEmbedding:
+    def embed_query(self, text: str, language: Optional[str] = None) -> QueryEmbedding:
         """Encode a search query → QueryEmbedding."""
         text = _normalize_text(text)
         if not text:
@@ -883,7 +908,7 @@ class EmbeddingGenerator:
         expanded = None
         self._lazy_init_hyde()
         if self._expander and self._expander.available:
-            expanded = self._expander.expand(text)
+            expanded = self._expander.expand(text, language=language)
             if expanded:
                 logger.debug("HyDE expanded query (+%d chars)", len(expanded))
 
@@ -911,11 +936,11 @@ class EmbeddingGenerator:
         )
 
     # Alias
-    def encode_query(self, text: str) -> QueryEmbedding:
-        return self.embed_query(text)
+    def encode_query(self, text: str, language: Optional[str] = None) -> QueryEmbedding:
+        return self.embed_query(text, language=language)
 
     def generate_query(self, text: str) -> QueryEmbedding:
-        return self.embed_query(text)
+        return self.embed_query(text, language=language)
 
     # ── Chunk embedding ──────────────────────────────────────────────
 

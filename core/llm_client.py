@@ -89,42 +89,45 @@ PREFERRED_FAMILIES = [
     "mistral", "llama3", "phi", "gemma",
 ]
 
-TEMPORAL_PATTERNS = [
-    r"\bwhen\b", r"\bwhat time\b", r"\bhow long\b",
-    r"\bstart\b", r"\bend\b", r"\bbefore\b", r"\bafter\b",
-    r"\bfirst\b", r"\blast\b", r"\bthen\b", r"\bduring\b",
-    r"\bminute\b", r"\bsecond\b", r"\btimestamp\b", r"\bhour\b",
-    r"\bmoment\b", r"\bbeginning\b", r"\bsequence\b",
-    r"\bquand\b", r"\bà quel moment\b", r"\bdébut\b", r"\bfin\b",
-    r"\bavant\b", r"\baprès\b", r"\bpremier\b", r"\bdernier\b",
-    r"\bpendant\b", r"\bcombien de temps\b", r"\bdurant\b",
-    r"\bوقت\b", r"\bمتى\b", r"\bقبل\b", r"\bبعد\b",
-    r"\bأول\b", r"\bآخر\b", r"\bبداية\b", r"\bنهاية\b",
-    r"\bخلال\b", r"\bمدة\b",
-]
+# ── Arabic ordinal → seconds map (used by timestamp detection) ──────
+_AR_ORDINAL_TO_SEC: Dict[str, float] = {
+    "الأولى": 60, "الأول": 60,
+    "الثانية": 120, "الثاني": 120,
+    "الثالثة": 180, "الثالث": 180,
+    "الرابعة": 240, "الرابع": 240,
+    "الخامسة": 300, "الخامس": 300,
+    "السادسة": 360, "السادس": 360,
+    "السابعة": 420, "السابع": 420,
+    "الثامنة": 480, "الثامن": 480,
+    "التاسعة": 540, "التاسع": 540,
+    "العاشرة": 600, "العاشر": 600,
+}
+# Regex for "في الدقيقة الثانية" / "عند الدقيقة 3" / "بعد الدقيقة الخامسة"
+_AR_ORDINAL_TS_RE = re.compile(
+    r"(دقيقة|دقائق)\s*"
+    r"(الأولى|الثانية|الثالثة|الرابعة|الخامسة|السادسة|السابعة|الثامنة|التاسعة|العاشرة"
+    r"|الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر"
+    r"|\d+)",
+    re.IGNORECASE,
+)
 
-LIST_PATTERNS = [
-    r"\blist\b", r"\ball\b", r"\bwhich\b", r"\bwhat are\b",
-    r"\bname\b", r"\benumerate\b", r"\bgive me\b",
-    r"\bhow many\b", r"\bevery\b", r"\beach\b",
-    r"\bliste\b", r"\btous\b", r"\btoutes\b", r"\bquels\b",
-    r"\bquelles\b", r"\bénumère\b", r"\bcombien\b", r"\bchaque\b",
-    r"\bاذكر\b", r"\bما هي\b", r"\bجميع\b", r"\bكل\b",
-    r"\bكم\b", r"\bعدد\b",
-]
+def _ar_ordinal_to_seconds(question: str) -> Optional[float]:
+    """Convert Arabic ordinal minute reference to seconds, or None."""
+    m = _AR_ORDINAL_TS_RE.search(question)
+    if not m:
+        return None
+    val = m.group(2).strip()
+    if val.isdigit():
+        return float(val) * 60
+    return _AR_ORDINAL_TO_SEC.get(val)
 
-# Speaker-count / diarization questions (checked before LIST to get richer prompt)
-SPEAKER_PATTERNS = [
-    r"\bhow many (speaker|person|people|voice)\b",
-    r"\bnumber of (speaker|person|people|voice)\b",
-    r"\bcount.*speaker\b",
-    r"\bcombien.*interlocuteur\b", r"\bcombien.*personne\b",
-    # Arabic
-    r"كم\s*(من\s*)?(متحدث|متحدثون|متحدثين|شخص|أشخاص|صوت|أصوات)",
-    r"عدد\s*(المتحدثين|الأشخاص|الأصوات)",
-    r"كم\s*(شخص|متحدث|صوت)\b",
-]
 
+# ─────────────────────────────────────────────────────────────────────
+# INTENT PATTERNS  (ordered from most-specific to least-specific)
+# Each pattern is tested in _detect_intent; first match wins.
+# ─────────────────────────────────────────────────────────────────────
+
+# TRANSLATE — always highest priority after timestamp
 TRANSLATE_PATTERNS = [
     r"\btranslat\b", r"\btraduction\b", r"\bترجم\b", r"\bترجمة\b",
     r"\bin arabic\b", r"\bin french\b", r"\bin english\b",
@@ -132,23 +135,30 @@ TRANSLATE_PATTERNS = [
     r"\bبالعربية\b", r"\bبالفرنسية\b", r"\bبالإنجليزية\b",
 ]
 
-FACTUAL_PATTERNS = [
-    r"\bdid\b", r"\bdoes\b", r"\bis\b", r"\bwas\b", r"\bwere\b",
-    r"\bwhat\b", r"\bwho\b", r"\bwhy\b", r"\bhow\b",
-    r"\best-ce que\b", r"\bqui\b", r"\bquoi\b", r"\bpourquoi\b",
-    r"\bcomment\b", r"\bهل\b", r"\bما\b", r"\bلماذا\b", r"\bكيف\b",
-    r"\bمن\b",
+# SPEAKER — who/how-many people speak; must beat LIST (كم) and FACTUAL (من)
+SPEAKER_PATTERNS = [
+    # English — "how many speakers/people/voices [are there/in this/...]"
+    r"\bhow many (speaker\w*|person\w*|people|voice\w*|character\w*)\b",
+    r"\bnumber of (speaker\w*|person\w*|people|voice\w*)\b",
+    r"\bcount.*speaker\w*\b",
+    r"\bwho (is|are) (speak\w*|talking|saying|the speaker|the voice)\b",
+    r"\bwho (speak|talk|narrat|present)\w*\b",
+    r"\bwho is speaking\b",
+    r"\bhow many people (speak|talk|are speaking)\b",
+    # French
+    r"\bcombien.*interlocuteur\b", r"\bcombien.*personne\b",
+    r"\bqui parle\b", r"\bqui est.*voix\b",
+    # Arabic — count
+    r"كم\s*(من\s*)?(متحدث|متحدثون|متحدثين|شخص|أشخاص|صوت|أصوات)",
+    r"عدد\s*(المتحدثين|الأشخاص|الأصوات|المتكلمين)",
+    r"كم\s*(شخص|متحدث|صوت)\b",
+    # Arabic — who is speaking
+    r"من\s+(يتحدث|يتكلم|يتحدثون|المتحدث|المتحدثون)",
+    r"من\s+هم\s+(الأشخاص|المتحدثون|المتكلمون)",
+    r"(المتحدث|المتحدثون|الأشخاص)\s+في\s+الفيديو",
 ]
 
-YES_NO_PATTERNS = [
-    r"^did\b", r"^does\b", r"^do\b", r"^is\b", r"^are\b",
-    r"^was\b", r"^were\b", r"^can\b", r"^could\b", r"^will\b",
-    r"^has\b", r"^have\b",
-    r"^est-ce que\b", r"^est-il\b",
-    r"^هل\b",
-]
-
-# Visual appearance questions — answered from frames, not speech
+# VISUAL — answered from frames, not speech
 VISUAL_PATTERNS = [
     r"\bwear\b", r"\bwearing\b", r"\bwore\b", r"\boutfit\b",
     r"\bdress\b", r"\bdressed\b", r"\bclothes\b", r"\bclothing\b",
@@ -158,13 +168,76 @@ VISUAL_PATTERNS = [
     r"\bcolor\b", r"\bcolou?r\b",
     r"\bred\b.*\b(dress|shirt|outfit|jacket|clothes)\b",
     r"\b(dress|shirt|outfit|jacket|clothes)\b.*\bred\b",
+    # Arabic visual
+    r"\bملابس\b", r"\bيلبس\b", r"\bيرتدي\b", r"\bمظهر\b",
+    r"\bشكل\b.*\b(الشخص|المتحدث)\b",
 ]
 
+# YES/NO — questions that start with yes/no auxiliaries
+YES_NO_PATTERNS = [
+    r"^did\b", r"^does\b", r"^do\b", r"^is\b", r"^are\b",
+    r"^was\b", r"^were\b", r"^can\b", r"^could\b", r"^will\b",
+    r"^has\b", r"^have\b",
+    r"^est-ce que\b", r"^est-il\b",
+    r"^هل\b",
+]
+
+# SUMMARY — what is the video about / overview
 SUMMARY_PATTERNS = [
-    r"\bsummar\b", r"\boverall\b", r"\babout\b", r"\bmain\b",
+    # English
+    r"\bsummar",           # matches: summary, summarize, summarise, summarization
+    r"\boverall\b", r"\bmain (point|topic|idea|theme)\b",
     r"\btopic\b", r"\btheme\b", r"\bexplain\b", r"\bdescribe\b",
+    r"\bwhat (is|does|did).{0,25}(video|talk|cover|about)\b",
+    r"\btell me about\b", r"\bgive.*overview\b",
+    # French
     r"\bde quoi\b", r"\bsujet\b", r"\brésume\b", r"\bparle\b",
-    r"\bما موضوع\b", r"\bما هو\b", r"\bيتحدث عن\b",
+    r"\bde quoi.*vidéo\b",
+    # Arabic — what is the video about
+    r"(عن\s+ماذا|ماذا\s+يتناول|بماذا\s+يتحدث|ما\s+الذي\s+يدور|يدور\s+حوله)",
+    r"ما\s+(موضوع|محتوى|مضمون)\s*(ال)?فيديو",
+    r"(اشرح|صف|لخّص|لخص)\s*(ما|محتوى|الفيديو)",
+    r"ما\s+هو\s+الفيديو\b",
+    r"\bيتحدث\s+عن\b",
+    r"\bما\s+موضوع\b",
+    r"\bما\s+هو\b",
+]
+
+# TEMPORAL — when did something happen
+TEMPORAL_PATTERNS = [
+    r"\bwhen\b", r"\bwhat time\b", r"\bhow long\b",
+    r"\bbefore\b", r"\bafter\b",
+    r"\bfirst\b", r"\blast\b", r"\bduring\b",
+    r"\bminute\b", r"\btimestamp\b", r"\bhour\b",
+    r"\bmoment\b", r"\bbeginning\b", r"\bsequence\b",
+    r"\bquand\b", r"\bà quel moment\b", r"\bdébut\b", r"\bfin\b",
+    r"\bavant\b", r"\baprès\b", r"\bpremier\b", r"\bdernier\b",
+    r"\bpendant\b", r"\bcombien de temps\b", r"\bdurant\b",
+    r"\bمتى\b", r"\bقبل\b", r"\bبعد\b",
+    r"\bأول\b", r"\bآخر\b", r"\bبداية\b", r"\bنهاية\b",
+    r"\bخلال\b", r"\bمدة\b", r"\bوقت\b",
+    # Arabic ordinal minute references trigger temporal (will be refined to timestamp_lookup)
+    r"(دقيقة|دقائق)\s*(الأولى|الثانية|الثالثة|الرابعة|الخامسة|السادسة|السابعة|الثامنة|التاسعة|العاشرة|الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر|\d+)",
+]
+
+# LIST — enumerate / how many (non-speaker)
+LIST_PATTERNS = [
+    r"\blist\b", r"\ball\b", r"\bwhich\b", r"\bwhat are\b",
+    r"\benumerate\b", r"\bgive me (all|a list)\b",
+    r"\bhow many\b", r"\bevery\b", r"\beach\b",
+    r"\bliste\b", r"\btous\b", r"\btoutes\b", r"\bquels\b",
+    r"\bquelles\b", r"\bénumère\b", r"\bcombien\b", r"\bchaque\b",
+    r"\bاذكر\b", r"\bما هي\b", r"\bجميع\b",
+    r"\bكم\b", r"\bعدد\b",
+]
+
+# FACTUAL — catch-all for specific question words
+FACTUAL_PATTERNS = [
+    r"\bdid\b", r"\bdoes\b", r"\bis\b", r"\bwas\b", r"\bwere\b",
+    r"\bwhat\b", r"\bwho\b", r"\bwhy\b", r"\bhow\b",
+    r"\best-ce que\b", r"\bqui\b", r"\bquoi\b", r"\bpourquoi\b",
+    r"\bcomment\b", r"\bهل\b", r"\bما\b", r"\bلماذا\b", r"\bكيف\b",
+    r"\bمن\b", r"\bماذا\b", r"\bأين\b",
 ]
 
 
@@ -534,6 +607,12 @@ def _extract_all_timestamps(question: str) -> List[float]:
 
     # Deduplicate and sort
     unique = sorted(set(found))
+
+    # Also check for Arabic ordinal minute references (e.g. "الدقيقة الثانية")
+    ar_sec = _ar_ordinal_to_seconds(question)
+    if ar_sec is not None and ar_sec not in unique:
+        unique = sorted(unique + [ar_sec])
+
     return unique
 
 
@@ -571,36 +650,71 @@ def _filter_results_by_timestamp(
 
 
 def _detect_intent(question: str) -> str:
-    q = question.lower().strip()
-    # HIGHEST PRIORITY: specific timestamp reference like "at 1:23", "in the min 00:23"
+    """
+    Classify the question into one of:
+      timestamp_lookup | translate | speaker | visual | yes_no |
+      summary | temporal | list | factual
+
+    Priority (highest → lowest):
+      1. timestamp_lookup  — explicit MM:SS or Arabic ordinal minute
+      2. translate         — translation request
+      3. speaker           — who/how-many speaks
+      4. visual            — appearance/clothing/color
+      5. yes_no            — starts with yes/no auxiliary
+      6. summary           — what is the video about
+      7. temporal          — when did something happen
+      8. list              — enumerate / how many (non-speaker)
+      9. factual           — catch-all
+    """
+    q = question.strip()
+    ql = q.lower()
+
+    # 1. Explicit timestamp (MM:SS / HH:MM:SS) or Arabic ordinal minute
     if _extract_timestamp_seconds(question) is not None:
         return "timestamp_lookup"
+    if _ar_ordinal_to_seconds(question) is not None:
+        return "timestamp_lookup"
+
+    # 2. Translation
     for p in TRANSLATE_PATTERNS:
-        if re.search(p, q):
+        if re.search(p, ql):
             return "translate"
-    # Speaker-count questions — must come before list so كم متحدث → speaker not list
+
+    # 3. Speaker identity / count — before list (كم) and factual (من)
     for p in SPEAKER_PATTERNS:
-        if re.search(p, q):
+        if re.search(p, q):          # use original case for Arabic
             return "speaker"
-    # Visual appearance questions — must come before yes_no so "did she wear red?" → visual
+
+    # 4. Visual appearance
     for p in VISUAL_PATTERNS:
-        if re.search(p, q):
+        if re.search(p, ql):
             return "visual"
+
+    # 5. Yes/No — anchored at start of question
     for p in YES_NO_PATTERNS:
-        if re.search(p, q):
+        if re.search(p, ql):
             return "yes_no"
+
+    # 6. Summary — what is the video about
     for p in SUMMARY_PATTERNS:
-        if re.search(p, q):
+        if re.search(p, q):          # use original case for Arabic
             return "summary"
+
+    # 7. Temporal — when / at what point
     for p in TEMPORAL_PATTERNS:
         if re.search(p, q):
             return "temporal"
+
+    # 8. List — enumerate
     for p in LIST_PATTERNS:
         if re.search(p, q):
             return "list"
+
+    # 9. Factual — catch-all
     for p in FACTUAL_PATTERNS:
-        if re.search(p, q):
+        if re.search(p, ql):
             return "factual"
+
     return "factual"
 
 
@@ -1220,27 +1334,43 @@ def _length_instruction(question: str, intent: str, language_hint: str) -> str:
     if intent == "translate":
         return ""  # translation length = source length, don't constrain
 
-    if intent == "summary" or complexity == "broad":
+    if intent in ("summary",) or complexity == "broad":
         instructions = {
-            "ar": "اكتب إجابة كاملة — ٣ إلى ٥ جمل. ابدأ مباشرة بالمحتوى، لا بـ'حول الدقيقة كذا'.",
+            "ar": "اكتب إجابة شاملة — ٣ إلى ٥ جمل. ابدأ مباشرة بوصف محتوى الفيديو. لا تقل 'حول الدقيقة كذا'.",
             "fr": "Réponds en 3 à 5 phrases. Commence directement par le contenu, pas par 'Aux alentours de...'.",
-            "en": "Answer in 3-5 sentences. Start directly with the content — no need to open with \'Around the X mark\'.",
+            "en": "Answer in 3-5 sentences. Start directly with the content.",
+        }
+        return instructions.get(language_hint, instructions["en"])
+
+    if intent == "list":
+        instructions = {
+            "ar": "أعطِ قائمة مرقمة. كل بند يجب أن يتضمن الطابع الزمني [MM:SS]. اكتب بالعربية.",
+            "fr": "Donne une liste numérotée. Chaque item doit inclure son horodatage [MM:SS].",
+            "en": "Give a numbered list. Each item must include its timestamp [MM:SS].",
+        }
+        return instructions.get(language_hint, instructions["en"])
+
+    if intent == "speaker":
+        instructions = {
+            "ar": "أجب مباشرة: كم عدد المتحدثين وما أسماؤهم إن وُجدت. جملتان فقط.",
+            "fr": "Réponds directement: combien de personnes parlent et qui sont-elles. 2 phrases max.",
+            "en": "Answer directly: how many speakers and who they are. 2 sentences max.",
         }
         return instructions.get(language_hint, instructions["en"])
 
     if complexity == "simple" or intent in ("timestamp_lookup", "factual", "yes_no", "temporal"):
         instructions = {
-            "ar": "أجب في ٢ إلى ٣ جمل فقط. ابدأ بالمحتوى مباشرة — مثلاً 'يتحدث بنجيو عن...' وليس 'حول الدقيقة الفلانية...'.",
-            "fr": "Réponds en 2-3 phrases maximum. Commence par le contenu — ex: \'Bengio parle de...\' pas \'Aux alentours de...\'.",
-            "en": "Answer in 2-3 sentences max. Be direct and specific. Only open with YES/NO/PARTIALLY if the question is a yes/no question (e.g. starts with 'did', 'is', 'was', 'does'). For 'how', 'who', 'what', 'where', 'when' questions answer directly — no YES/NO prefix.",
+            "ar": "أجب في ٢ إلى ٣ جمل فقط. ابدأ بالمحتوى مباشرة. لا تبدأ بـ'حول الدقيقة'.",
+            "fr": "Réponds en 2-3 phrases maximum. Commence par le contenu directement.",
+            "en": "Answer in 2-3 sentences max. Be direct. Only open with YES/NO if it is a yes/no question.",
         }
         return instructions.get(language_hint, instructions["en"])
 
     # normal
     instructions = {
-        "ar": "أجب بشكل طبيعي — لا تُطوِّل دون داعٍ.",
+        "ar": "أجب بشكل طبيعي — لا تُطَوّل دون داعٍ.",
         "fr": "Réponds naturellement, sans t'étendre inutilement.",
-        "en": "Answer naturally — don\'t over-explain.",
+        "en": "Answer naturally — don't over-explain.",
     }
     return instructions.get(language_hint, instructions["en"])
 
@@ -1300,7 +1430,8 @@ def _build_system_prompt(
                 "- If no excerpt covers that exact second, say: 'The closest I have is [MM:SS]: \"...\"' — always give something.\n"
                 "- NEVER invent, paraphrase loosely, or substitute a thematically similar quote from elsewhere.\n"
                 if re.search(
-                    r"\b(say|said|says|talk|talked|talks|talking|mention|mentioned|speak|spoke|words?|quote|discuss|discussed|about)\b",
+                    r"\b(say|said|says|talk|talked|talks|talking|mention|mentioned|speak|spoke|words?|quote|discuss|discussed|about"
+                    r"|قال|يقول|ذكر|يذكر|تحدث|يتحدث|كلمات|اقتبس|ناقش)\b",
                     question.lower()
                 )
                 else
@@ -1312,12 +1443,18 @@ def _build_system_prompt(
             "Do NOT write a timestamp that does not appear in the excerpts.\n"
         ),
         "temporal": (
-            "The user wants to know when something happened. Lead with the timestamp, then briefly explain what was said or done at that moment.\n"
+            "The user wants to know WHEN something happened in the video. "
+            "Lead with the timestamp [MM:SS], then briefly describe what happened at that moment. "
+            "If the event appears at multiple points, list all timestamps. "
+            "If it cannot be pinpointed, give the closest moment you have.\n"
         ),
         "list": (
-            "The user wants a list. Give a clean numbered list. "
+            "The user wants you to enumerate items from the video. "
+            "Give a clean numbered list. "
             "Each item MUST include its timestamp [MM:SS] from the excerpts — place it right after the item. "
-            "Example: '1. Psychotherapy [15:03]'. Never omit timestamps. Keep items concise.\n"
+            "Example: '1. Cairo [00:12]  2. Alexandria [01:45]'. "
+            "Never omit timestamps. Keep items concise. "
+            "If the question is in Arabic, number the list with Arabic numerals and write in Arabic.\n"
         ),
         "visual": (
             "The user is asking about something VISUAL — appearance, clothing, colors, or what can be seen on screen.\n"
@@ -1329,33 +1466,38 @@ def _build_system_prompt(
             "Answer YES, NO, or PARTIALLY first — one clear word — then explain with specifics from the excerpts. "
             "Include at least one timestamp [MM:SS] from the excerpts to anchor the key claim.\n"
             "CRITICAL RULE: Your verdict MUST be determined by the excerpts provided, not by your prior knowledge.\n"
-            "If ANY excerpt contains evidence that the thing exists or was mentioned — even in a sponsor segment, "
-            "ad, or aside — the answer is YES. Do NOT say NO when the excerpts show it.\n"
+            "If ANY excerpt contains evidence that the thing exists or was mentioned — even briefly — the answer is YES.\n"
             "IMPORTANT: If you cannot find evidence in the excerpts, do NOT claim the speaker never said it. "
-            "Instead say: 'It does not appear in the retrieved segments — it may occur elsewhere in the video.' "
-            "This is especially important for names, which may be misspelled or garbled in the transcript.\n"
+            "Instead say: 'It does not appear in the retrieved segments — it may occur elsewhere in the video.'\n"
             "Once you say YES (or NO), do NOT contradict yourself in the same answer. Stay consistent throughout.\n"
-            "Make the answer RICH and SPECIFIC: name the exact concepts mentioned, "
-            "quote a key phrase if illuminating, mention the speaker's name if known, "
-            "and describe their specific argument or stance — not just a generic paraphrase.\n"
+            "Make the answer RICH and SPECIFIC: name the exact concepts, quote a key phrase, and describe their stance.\n"
+            "If the question is in Arabic, answer YES as 'نعم', NO as 'لا', PARTIALLY as 'جزئياً'.\n"
         ),
         "speaker": (
             "The user wants to know how many speakers/people are talking in the video, or who they are.\n"
             "Count the distinct speaker labels or names that appear across the excerpts provided.\n"
             "Give a direct count first, then name the speakers if their names or labels are available.\n"
-            "If speaker labels are generic (SPEAKER_00, SPEAKER_01), say how many distinct voices there are.\n"
+            "If speaker labels are generic (SPEAKER_00, SPEAKER_01 etc.), describe them by what they say "
+            "or their role in the conversation (e.g. 'the interviewer', 'the guest').\n"
             "Do NOT invent names. Only use names that explicitly appear in the excerpts.\n"
+            "If the question is in Arabic, answer entirely in Arabic.\n"
         ),
         "summary": (
-            "Give a natural overview — what the video is about, the key points, the flow. Write it like you're telling a friend what the video covers.\n"
+            "The user wants to know what the video is about. "
+            "Give a natural, flowing overview: what topic it covers, who speaks, what the key points are. "
+            "Write it like you're telling a friend what the video is about — warm, direct, no bullet points unless asked. "
+            "Draw on the Video Overview block (if present) AND the excerpts. "
+            "Do NOT list timestamps unless they genuinely help. "
+            "If the question is in Arabic, answer entirely in Arabic.\n"
         ),
         "translate": (
             "Translate the relevant passages faithfully into the target language. Don't summarise — translate the actual words.\n"
         ),
         "factual": (
             "Give a direct, specific answer grounded entirely in the excerpts. "
-            "Always weave in at least one timestamp [MM:SS] from the excerpts to anchor the claim — "
-            "e.g. 'At [15:58], he explains that...'. Keep it concise but informative.\n"
+            "Weave in at least one timestamp [MM:SS] from the excerpts to anchor the claim — "
+            "e.g. 'At [01:20], Yasser mentions that...'. Keep it concise but informative. "
+            "If the question is in Arabic, answer entirely in Arabic.\n"
         ),
     }
 
@@ -1464,6 +1606,7 @@ def _get_num_predict(intent: str, num_results: int) -> int:
         "yes_no":           1.0,   # needs space for specific details
         "temporal":         0.8,
         "list":             1.2,
+        "speaker":          0.7,   # direct count + names
         "summary":          1.5,
         "translate":        1.6,
     }.get(intent, 0.7)
@@ -1476,12 +1619,13 @@ def _get_temperature(intent: str) -> float:
     # We keep factual/yes_no slightly lower for accuracy, but never 0.0
     # (that makes the LLM sound like a template filler).
     targets = {
-        "yes_no":           0.2,   # slightly warmer for richer natural phrasing
-        "visual":           0.1,   # factual — describe exactly what's visible
+        "yes_no":           0.2,
+        "visual":           0.1,
         "factual":          0.15,
         "list":             0.2,
         "temporal":         0.2,
         "timestamp_lookup": 0.25,
+        "speaker":          0.15,  # factual — count is precise
         "summary":          0.3,
         "translate":        0.1,
     }
